@@ -15,6 +15,7 @@
 #endregion
 
 using System;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -127,8 +128,9 @@ namespace ProxyProtocol
 			var previousTimeout = socket.ReceiveTimeout;
 			// One budget for the entire header, applied before every
 			// blocking read, so the sum of many short reads cannot stretch
-			// the handshake indefinitely.
-			var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+			// the handshake indefinitely. Measured on a monotonic clock: a
+			// wall-clock step must not stretch or cut the deadline.
+			var deadline = new HeaderDeadline(timeoutMs);
 			try
 			{
 				ArmTimeout(socket, deadline, peer);
@@ -152,9 +154,9 @@ namespace ProxyProtocol
 
 		/// <summary>Give the socket exactly the time that is left of the
 		/// header's overall budget before the next blocking read.</summary>
-		static void ArmTimeout(Socket socket, DateTime deadline, IPEndPoint peer)
+		static void ArmTimeout(Socket socket, HeaderDeadline deadline, IPEndPoint peer)
 		{
-			var remaining = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+			var remaining = deadline.RemainingMilliseconds;
 			if (remaining <= 0)
 				throw new ProxyProtocolException(
 					$"The PROXY header from {peer} did not arrive within its overall time budget.");
@@ -173,7 +175,7 @@ namespace ProxyProtocol
 			return ReferenceEquals(address, endpoint.Address) ? endpoint : new IPEndPoint(address, endpoint.Port);
 		}
 
-		static ProxyHeader ReadWithTimeout(Socket socket, IPEndPoint peer, DateTime deadline)
+		static ProxyHeader ReadWithTimeout(Socket socket, IPEndPoint peer, HeaderDeadline deadline)
 		{
 			ArmTimeout(socket, deadline, peer);
 			var prefix = ReadExact(socket, 12, peer, deadline);
@@ -188,7 +190,7 @@ namespace ProxyProtocol
 				$"Peer {peer} is trusted to send a PROXY header but sent something that is neither v1 nor v2.");
 		}
 
-		static ProxyHeader ReadV2(Socket socket, byte[] signature, IPEndPoint peer, DateTime deadline)
+		static ProxyHeader ReadV2(Socket socket, byte[] signature, IPEndPoint peer, HeaderDeadline deadline)
 		{
 			// signature = the 12-byte v2 signature; read ver_cmd, fam, len next.
 			ArmTimeout(socket, deadline, peer);
@@ -246,7 +248,7 @@ namespace ProxyProtocol
 			}
 		}
 
-		static ProxyHeader ReadV1(Socket socket, byte[] start, IPEndPoint peer, DateTime deadline)
+		static ProxyHeader ReadV1(Socket socket, byte[] start, IPEndPoint peer, HeaderDeadline deadline)
 		{
 			// The 12 bytes we already read may contain the whole line, so
 			// scan them for CRLF before reading more.
@@ -290,7 +292,7 @@ namespace ProxyProtocol
 			return new ProxyHeader { Source = new IPEndPoint(address, port), Version = ProxyProtocolVersion.V1, Kind = ProxyHeaderKind.Forwarded };
 		}
 
-		static byte[] ReadLineContinuation(Socket socket, byte[] start, IPEndPoint peer, DateTime deadline)
+		static byte[] ReadLineContinuation(Socket socket, byte[] start, IPEndPoint peer, HeaderDeadline deadline)
 		{
 			// Byte by byte up to the v1 limit, so a peer can never push us
 			// past it by withholding the CRLF.
@@ -334,7 +336,7 @@ namespace ProxyProtocol
 			return line;
 		}
 
-		static byte[] ReadExact(Socket socket, int count, IPEndPoint peer, DateTime deadline)
+		static byte[] ReadExact(Socket socket, int count, IPEndPoint peer, HeaderDeadline deadline)
 		{
 			if (count == 0)
 				return Array.Empty<byte>();
@@ -372,6 +374,25 @@ namespace ProxyProtocol
 					return false;
 
 			return true;
+		}
+
+		/// <summary>One overall budget for a whole header, measured on a
+		/// monotonic clock: a wall-clock step must not stretch or cut the
+		/// handshake deadline.</summary>
+		readonly struct HeaderDeadline
+		{
+			readonly Stopwatch started;
+			readonly int budgetMs;
+
+			public HeaderDeadline(int budgetMs)
+			{
+				this.budgetMs = budgetMs;
+				started = Stopwatch.StartNew();
+			}
+
+			/// <summary>The milliseconds left of the budget; zero or less
+			/// once it is spent.</summary>
+			public int RemainingMilliseconds => budgetMs - (int)started.ElapsedMilliseconds;
 		}
 	}
 }

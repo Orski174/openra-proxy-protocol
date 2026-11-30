@@ -473,6 +473,220 @@ namespace ProxyProtocol.Tests
 		}
 
 		[Fact]
+		public void UntrustedPerAddressSlotIsReleasedOnEveryExitPath()
+		{
+			// The per-address slot an untrusted peer holds from accept time
+			// on must come back on every path out of the handler, or a few
+			// leaked slots lock the address out until a restart. Each leg
+			// below exits early, then shows the same address can connect
+			// again.
+			var options = new FrontDoorOptions { MaxConnectionsPerIp = 1 };
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.Loopback, 0), IPAddress.Loopback, upstream.Port,
+				new CidrSet(new string[0]), IsBanned, "(none)", options))
+			{
+				// A banned untrusted peer is closed before the engine sees
+				// it - after the slot was taken at accept.
+				lock (banned)
+					banned.Add("127.0.0.1");
+				var bannedClient = Connect(door);
+				try
+				{
+					bannedClient.Send(Encoding.ASCII.GetBytes("banned"), SocketFlags.None);
+					Assert.True(WaitForClose(bannedClient));
+					Assert.Empty(SeenEndpoints());
+				}
+				finally
+				{
+					bannedClient.Close();
+				}
+
+				// The slot must have come back: the same address connects
+				// again and reaches the engine once unbanned.
+				lock (banned)
+					banned.Remove("127.0.0.1");
+				ExpectConnectReachesEngine(door, "after-ban", 40090, trusted: false);
+
+				// A connection that ends normally must release its slot
+				// too: the next connection from the same address is not
+				// refused at the door.
+				ExpectConnectReachesEngine(door, "first", 40091, trusted: false);
+				ExpectConnectReachesEngine(door, "second", 40092, trusted: false);
+			}
+		}
+
+		[Fact]
+		public void UntrustedPerAddressSlotIsReleasedWhenUpstreamIsUnreachable()
+		{
+			// A dead engine port (the engine stops listening while a game
+			// runs): the connect fails after the slot was taken at accept,
+			// and the slot must still come back - attempt after attempt
+			// reaches the connect stage again instead of being refused at
+			// the door. While a previous attempt's slot has not been
+			// released yet the door refuses the next one; such a refusal
+			// is retried, and a slot that never comes back fails the count
+			// below on timeout.
+			var deadEngine = new EchoServer(); // only to reserve a port
+			var deadPort = deadEngine.Port;
+			deadEngine.Dispose();
+
+			var options = new FrontDoorOptions { MaxConnectionsPerIp = 1 };
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.Loopback, 0), IPAddress.Loopback, deadPort,
+				new CidrSet(new string[0]), IsBanned, "(none)", options))
+			{
+				var reachedTheEngine = 0;
+				var deadline = DateTime.UtcNow.AddSeconds(15);
+				while (reachedTheEngine < 3 && DateTime.UtcNow < deadline)
+				{
+					var client = Connect(door);
+					try
+					{
+						client.Send(Encoding.ASCII.GetBytes("x"), SocketFlags.None);
+						WaitForClose(client);
+
+						// The handler ran to the connect stage - and
+						// released the slot afterwards: every "cannot reach
+						// the engine" line is one connection that got past
+						// the per-address cap.
+						var reached = LogCount(door, "cannot reach the engine");
+						if (reached > reachedTheEngine)
+							reachedTheEngine = reached;
+					}
+					finally
+					{
+						client.Close();
+					}
+				}
+
+				Assert.Equal(3, reachedTheEngine);
+			}
+		}
+
+		[Fact]
+		public void TrustedPerAddressSlotIsReleasedOnEveryExitPath()
+		{
+			// The per-address slot a trusted peer takes once its header
+			// names the client must come back on every path out of the
+			// handler. Each leg below exits early - or ends normally -
+			// then shows the same claimed address can connect again.
+			var options = new FrontDoorOptions { MaxConnectionsPerIp = 1 };
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.Loopback, 0), IPAddress.Loopback, upstream.Port,
+				new CidrSet(new[] { "127.0.0.1/32" }), IsBanned, "127.0.0.1/32 (tests)", options))
+			{
+				// A failed handshake (garbage instead of a header) closes
+				// the connection fail-closed, before any slot is taken.
+				var garbage = Connect(door);
+				try
+				{
+					garbage.Send(Encoding.ASCII.GetBytes("GARBAGE\r\n"), SocketFlags.None);
+					Assert.True(WaitForClose(garbage));
+				}
+				finally
+				{
+					garbage.Close();
+				}
+
+				// The claimed address is untouched by the failed handshake.
+				ExpectConnectReachesEngine(door, "after-garbage", 40100, trusted: true);
+
+				// A LOCAL health check is closed without forwarding - and
+				// without holding the address's slot.
+				var local = Connect(door);
+				try
+				{
+					local.Send(TestAddresses.V2Local(), SocketFlags.None);
+					Assert.True(WaitForClose(local));
+				}
+				finally
+				{
+					local.Close();
+				}
+
+				ExpectConnectReachesEngine(door, "after-local", 40101, trusted: true);
+
+				// A banned claimed address is closed after its slot was
+				// taken (the header named it first): the slot must come
+				// back with the connection.
+				lock (banned)
+					banned.Add(TestAddresses.DocV4a);
+				var bannedClient = Connect(door);
+				try
+				{
+					var header = TestAddresses.V2(0x01, 0x11,
+						TestAddresses.V4Bytes(TestAddresses.DocV4a), TestAddresses.V4Bytes("198.51.100.7"),
+						40102, (ushort)((IPEndPoint)door.ListenEndPoint).Port);
+					bannedClient.Send(header, SocketFlags.None);
+					Assert.True(WaitForClose(bannedClient));
+				}
+				finally
+				{
+					bannedClient.Close();
+				}
+
+				lock (banned)
+					banned.Remove(TestAddresses.DocV4a);
+				ExpectConnectReachesEngine(door, "after-ban", 40103, trusted: true);
+
+				// A connection that ends normally releases its slot too.
+				ExpectConnectReachesEngine(door, "first", 40104, trusted: true);
+				ExpectConnectReachesEngine(door, "second", 40105, trusted: true);
+			}
+		}
+
+		[Fact]
+		public void TrustedPerAddressSlotIsReleasedWhenUpstreamIsUnreachable()
+		{
+			// A dead engine port: the header has already named the client
+			// and taken its slot when the connect fails; the slot must
+			// still come back - attempt after attempt reaches the connect
+			// stage again instead of being refused at the door. While a
+			// previous attempt's slot has not been released yet the door
+			// refuses the next one; such a refusal is retried, and a slot
+			// that never comes back fails the count below on timeout.
+			var deadEngine = new EchoServer(); // only to reserve a port
+			var deadPort = deadEngine.Port;
+			deadEngine.Dispose();
+
+			var options = new FrontDoorOptions { MaxConnectionsPerIp = 1 };
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.Loopback, 0), IPAddress.Loopback, deadPort,
+				new CidrSet(new[] { "127.0.0.1/32" }), IsBanned, "127.0.0.1/32 (tests)", options))
+			{
+				var reachedTheEngine = 0;
+				var deadline = DateTime.UtcNow.AddSeconds(15);
+				while (reachedTheEngine < 3 && DateTime.UtcNow < deadline)
+				{
+					var client = Connect(door);
+					try
+					{
+						var header = TestAddresses.V2(0x01, 0x11,
+							TestAddresses.V4Bytes(TestAddresses.DocV4a), TestAddresses.V4Bytes("198.51.100.7"),
+							40110, (ushort)((IPEndPoint)door.ListenEndPoint).Port);
+						client.Send(header, SocketFlags.None);
+						client.Send(Encoding.ASCII.GetBytes("x"), SocketFlags.None);
+						WaitForClose(client);
+
+						// The handler ran to the connect stage - and
+						// released the slot afterwards: every "cannot reach
+						// the engine" line is one connection that got past
+						// the per-address cap.
+						var reached = LogCount(door, "cannot reach the engine");
+						if (reached > reachedTheEngine)
+							reachedTheEngine = reached;
+					}
+					finally
+					{
+						client.Close();
+					}
+				}
+
+				Assert.Equal(3, reachedTheEngine);
+			}
+		}
+
+		[Fact]
 		public void IPv6AddressesInTheSamePrefixShareThePerAddressCap()
 		{
 			// Default /64 keying: two claimed IPv6 sources in the same /64
@@ -794,6 +1008,96 @@ namespace ProxyProtocol.Tests
 		{
 			lock (upstream.SeenEndpoints)
 				return upstream.SeenEndpoints.ToArray();
+		}
+
+		static int LogCount(FrontDoor door, string fragment)
+		{
+			var count = 0;
+			foreach (var line in door.LogLines)
+				if (line.Contains(fragment, StringComparison.Ordinal))
+					count++;
+			return count;
+		}
+
+		/// <summary>Connect, announce a claimed source when the peer is
+		/// trusted, send a unique marker and wait until the marker reaches
+		/// the engine, then close. While a previous connection's
+		/// per-address slot has not been released yet - the release lands
+		/// a moment after that connection's client socket closed - the
+		/// door refuses this one; such a refusal is retried. A slot that
+		/// never comes back fails on timeout: that is the leak under
+		/// test.</summary>
+		void ExpectConnectReachesEngine(FrontDoor door, string payload, ushort sourcePort, bool trusted)
+		{
+			var deadline = DateTime.UtcNow.AddSeconds(10);
+			while (true)
+			{
+				var client = Connect(door);
+				var relayed = false;
+				try
+				{
+					try
+					{
+						if (trusted)
+						{
+							var header = TestAddresses.V2(0x01, 0x11,
+								TestAddresses.V4Bytes(TestAddresses.DocV4a), TestAddresses.V4Bytes("198.51.100.7"),
+								sourcePort, (ushort)((IPEndPoint)door.ListenEndPoint).Port);
+							client.Send(header, SocketFlags.None);
+						}
+
+						client.Send(Encoding.ASCII.GetBytes(payload), SocketFlags.None);
+					}
+					catch (SocketException e)
+						when (e.SocketErrorCode == SocketError.ConnectionReset
+							|| e.SocketErrorCode == SocketError.ConnectionAborted)
+					{
+						// The door refused this one before we could speak.
+					}
+
+					// Wait until either the marker reaches the engine (the
+					// slot was free) or the door closes us (refused: the
+					// previous slot is still held).
+					var buffer = new byte[64];
+					var until = DateTime.UtcNow.AddSeconds(5);
+					while (DateTime.UtcNow < until && !relayed)
+					{
+						lock (upstream.SeenPayloads)
+							relayed = upstream.SeenPayloads.Contains(payload);
+						if (relayed)
+							break;
+
+						try
+						{
+							client.ReceiveTimeout = 50;
+							if (client.Receive(buffer, SocketFlags.None) == 0)
+								break; // closed by the door: refused
+						}
+						catch (SocketException e)
+						{
+							// A reset or abort is a refusal; a receive
+							// timeout just means the relay is live but
+							// quiet - keep polling.
+							if (e.SocketErrorCode == SocketError.ConnectionReset
+								|| e.SocketErrorCode == SocketError.ConnectionAborted)
+								break;
+							if (e.SocketErrorCode != SocketError.TimedOut)
+								throw;
+						}
+					}
+				}
+				finally
+				{
+					client.Close();
+				}
+
+				if (relayed)
+					return;
+
+				if (DateTime.UtcNow >= deadline)
+					throw new TimeoutException(
+						$"the per-address slot never came back: '{payload}' never reached the engine");
+			}
 		}
 
 		IPEndPoint LastSeenEndpoint()

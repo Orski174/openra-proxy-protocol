@@ -49,10 +49,11 @@ Does:
   client address - for a trusted peer the address its header names, for an
   untrusted peer its own, with IPv6 keyed per configurable prefix so one
   /64 cannot hold every slot), a connect timeout, an overall header
-  deadline, idle and optional total timeouts on every relay (enforced
-  independently: disabling the idle timeout does not disable the total
-  deadline). Anything over a cap is refused gracefully; a resource-limit
-  failure closes one connection, never the server process.
+  deadline, idle and optional total timeouts on every relay - on both the
+  receive and the send path, enforced independently (disabling the idle
+  timeout does not disable the total deadline). Anything over a cap is
+  refused gracefully; a resource-limit failure closes one connection,
+  never the server process.
 - Logs every decision as `realip:` lines in the server log.
 
 Doesn't:
@@ -127,7 +128,7 @@ engine derives the mod id from it, and clients must match the version.
 | `REALIP_TRUST_MAX_PREFIX` | Optional `"<v4 bits>,<v6 bits>"` cap on prefix width, default `32,128`: only host routes. Widen only with a reason. |
 | `REALIP_MAX_CONNECTIONS` | Maximum concurrently relayed connections, default `64`. A connection over the cap is closed at the door and never reaches the engine. |
 | `REALIP_MAX_CONNECTIONS_PER_IP` | Maximum concurrently relayed connections from one client address, default `8`. `0` disables the per-address cap. For a trusted peer the address is the real client address its PROXY header names (a cap on the proxy's own address would throttle every player behind it together); for an untrusted peer it is the peer's own address. |
-| `REALIP_PER_IP_V6_PREFIX` | IPv6 prefix length the per-address cap keys on, default `64`: addresses sharing the prefix share one bucket, so one subscriber (typically one /64) cannot hold a slot per full address. `128` keys the full address. IPv4 is always keyed on the full address. |
+| `REALIP_PER_IP_V6_PREFIX` | IPv6 prefix length the per-address cap keys on, default `64`: addresses inside one /64 share one bucket, so one subscriber cannot spread the cap over each of its full addresses. That is all it buys: an ISP that delegates a customer a wider prefix (a /60, /56 or /48) still gets one bucket per /64 inside it, so that one customer can hold several buckets' worth of slots — key a wider prefix here (e.g. `56`) or lean on `REALIP_MAX_CONNECTIONS` if that matters. `128` keys the full address. IPv4 is always keyed on the full address. |
 | `REALIP_IDLE_TIMEOUT` | Seconds a relayed connection may stay silent before both sides are closed, default `300`. `0` disables the idle timeout. |
 | `REALIP_TOTAL_TIMEOUT` | Seconds a relayed connection may live in total, default `0` (unlimited): a game may take as long as it takes; the idle timeout bounds dead connections. Enforced independently of the idle timeout: with the idle timeout disabled, the total deadline still ends the connection. |
 
@@ -187,6 +188,19 @@ Make the internal port unreachable except from the front door:
 - in a clustered or containerised deployment, remember that *anything
   inside the network* can usually reach the port - the loopback check at
   join time is the last line of defence, not a substitute for the rule.
+
+### Known limits, left as they are
+
+- The connection caps bound concurrency, not abuse: connections that never
+  join a lobby but keep sending a byte within the idle window can hold the
+  global cap's slots indefinitely. A "must have joined within N seconds"
+  rule would close that; it is deliberately not implemented.
+- Every refusal logs one line, and the trait copies them into the server
+  log, so a connect flood grows the log at the attacker's rate. Aggregate
+  or rate-limit the `realip:` lines where log retention matters.
+- The front-door options are read once at start and kept by reference: a
+  library caller that later weakens them (say, `ConnectTimeoutMs = -1`) is
+  not re-validated. The server trait never touches them after start.
 
 ## Measuring the proxy's source address
 
