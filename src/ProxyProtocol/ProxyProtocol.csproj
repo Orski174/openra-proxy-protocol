@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- PROXY protocol reader, CIDR matching and the TCP front door.
+       Deliberately free of any OpenRA dependency: it only uses the base
+       class library, so it can be reused (e.g. in an upstream engine
+       change) without linking against GPL game assemblies. -->
+
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <RootNamespace>ProxyProtocol</RootNamespace>
+    <AssemblyName>ProxyProtocol</AssemblyName>
+  </PropertyGroup>
+
+</Project>

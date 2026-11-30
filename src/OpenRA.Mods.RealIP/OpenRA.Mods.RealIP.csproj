@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The server trait assembly. Built against the pinned release's own
+       OpenRA.Game.dll and OpenRA.Mods.Common.dll (taken from the extracted,
+       size- and SHA-256-verified AppImage); OpenRADir is set in
+       Directory.Build.props or on the command line. -->
+
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <RootNamespace>OpenRA.Mods.RealIP</RootNamespace>
+    <AssemblyName>OpenRA.Mods.RealIP</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The PROXY reader and front door ship inside this one assembly: the
+         standalone ProxyProtocol library (src/ProxyProtocol) is shared in by
+         source, so the engine has a single DLL to load and the same tested
+         code also builds the standalone library for reuse. -->
+    <Compile Include="..\ProxyProtocol\*.cs" Link="ProxyProtocol\%(Filename)%(Extension)" />
+    <Reference Include="OpenRA.Game">
+      <HintPath>$(OpenRADir)\OpenRA.Game.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="OpenRA.Mods.Common">
+      <HintPath>$(OpenRADir)\OpenRA.Mods.Common.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>
