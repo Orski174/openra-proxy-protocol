@@ -1,0 +1,111 @@
+name: Release
+
+# Runs only on a tag. Two jobs, so the write token never runs build code:
+#  - build (contents: read): builds and tests the DLL from the pinned,
+#    verified OpenRA release and uploads the assets as a workflow artifact.
+#    The checkout keeps no credentials (persist-credentials: false), so a
+#    compromised third-party build step cannot use the token.
+#  - publish (contents: write): downloads the artifact, re-verifies its
+#    hashes and creates the release. No repository code is built here.
+# Nothing builds or publishes without the tag.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up the pinned .NET SDK
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 6.0.428
+          global-json-file: global.json
+
+      - name: Download, verify and extract the pinned OpenRA release
+        run: |
+          VERSION=release-20250330
+          SIZE=44026360
+          SHA256=3cb71c7428188c8526dd8916993fc16fa17ba5f28a35968a8267f3db9f2186fe
+          curl -fL --retry 3 -o openra.AppImage \
+            "https://github.com/OpenRA/OpenRA/releases/download/${VERSION}/OpenRA-Red-Alert-x86_64.AppImage"
+          test "$(stat -c %s openra.AppImage)" = "${SIZE}"
+          echo "${SHA256}  openra.AppImage" | sha256sum -c
+          chmod +x openra.AppImage
+          ./openra.AppImage --appimage-extract >/dev/null
+          test -f squashfs-root/usr/lib/openra/OpenRA.Game.dll
+          test -f squashfs-root/usr/lib/openra/OpenRA.Mods.Common.dll
+
+      - name: Build and run the unit tests
+        run: |
+          for p in src/ProxyProtocol/ProxyProtocol.csproj \
+                   src/OpenRA.Mods.RealIP/OpenRA.Mods.RealIP.csproj \
+                   tests/ProxyProtocol.Tests/ProxyProtocol.Tests.csproj; do
+            dotnet build "$p" -c Release -p:OpenRADir="$PWD/squashfs-root/usr/lib/openra" --nologo
+          done
+          dotnet test tests/ProxyProtocol.Tests/ProxyProtocol.Tests.csproj \
+            -c Release -m:1 --nologo
+
+      # Deterministic build: run it twice; the release asset is the one the
+      # second build produced, and the two must agree.
+      - name: Build twice and check the bytes agree
+        run: |
+          rm -rf rel-1 rel-2
+          dotnet publish src/OpenRA.Mods.RealIP/OpenRA.Mods.RealIP.csproj -c Release \
+            -p:OpenRADir="$PWD/squashfs-root/usr/lib/openra" -o rel-1 --nologo
+          dotnet publish src/OpenRA.Mods.RealIP/OpenRA.Mods.RealIP.csproj -c Release \
+            -p:OpenRADir="$PWD/squashfs-root/usr/lib/openra" -o rel-2 --nologo
+          H1=$(sha256sum rel-1/OpenRA.Mods.RealIP.dll | cut -d' ' -f1)
+          H2=$(sha256sum rel-2/OpenRA.Mods.RealIP.dll | cut -d' ' -f1)
+          test "$H1" = "$H2"
+          echo "DETERMINISTIC: $H1"
+
+      - name: Package the release assets
+        run: |
+          mkdir assets
+          cp rel-2/OpenRA.Mods.RealIP.dll assets/
+          (cd assets && sha256sum OpenRA.Mods.RealIP.dll > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload the release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: assets/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to create the release and upload its assets
+    steps:
+      - name: Download the release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: assets
+
+      - name: Verify the assets match the build job's hashes
+        run: (cd assets && sha256sum -c SHA256SUMS)
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "OpenRA.Mods.RealIP.dll for OpenRA release-20250330, built by GitHub Actions. Verify with SHA256SUMS before installing." \
+            assets/OpenRA.Mods.RealIP.dll assets/SHA256SUMS

@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Set up the pinned .NET SDK
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 6.0.428
+          global-json-file: global.json
+
+      - name: Download, verify and extract the pinned OpenRA release
+        run: |
+          # Exactly the same checks an operator's installer does: SIZE then
+          # SHA-256, before anything extracted here is executed.
+          VERSION=release-20250330
+          SIZE=44026360
+          SHA256=3cb71c7428188c8526dd8916993fc16fa17ba5f28a35968a8267f3db9f2186fe
+          curl -fL --retry 3 -o openra.AppImage \
+            "https://github.com/OpenRA/OpenRA/releases/download/${VERSION}/OpenRA-Red-Alert-x86_64.AppImage"
+          test "$(stat -c %s openra.AppImage)" = "${SIZE}"
+          echo "${SHA256}  openra.AppImage" | sha256sum -c
+          # Runners have no FUSE; --appimage-extract unpacks without it.
+          chmod +x openra.AppImage
+          ./openra.AppImage --appimage-extract >/dev/null
+          test -f squashfs-root/usr/lib/openra/OpenRA.Game.dll
+          test -f squashfs-root/usr/lib/openra/OpenRA.Mods.Common.dll
+
+      - name: Build (deterministic settings)
+        run: |
+          for p in src/ProxyProtocol/ProxyProtocol.csproj \
+                   src/OpenRA.Mods.RealIP/OpenRA.Mods.RealIP.csproj \
+                   tests/ProxyProtocol.Tests/ProxyProtocol.Tests.csproj; do
+            dotnet build "$p" -c Release -p:OpenRADir="$PWD/squashfs-root/usr/lib/openra" --nologo
+          done
+
+      - name: Unit tests
+        run: >
+          dotnet test tests/ProxyProtocol.Tests/ProxyProtocol.Tests.csproj
+          -c Release -m:1 --nologo
+
+      - name: Determinism check (two builds, one hash)
+        run: |
+          rm -rf det-1 det-2
+          dotnet publish src/OpenRA.Mods.RealIP/OpenRA.Mods.RealIP.csproj -c Release \
+            -p:OpenRADir="$PWD/squashfs-root/usr/lib/openra" -o det-1 --nologo
+          dotnet publish src/OpenRA.Mods.RealIP/OpenRA.Mods.RealIP.csproj -c Release \
+            -p:OpenRADir="$PWD/squashfs-root/usr/lib/openra" -o det-2 --nologo
+          sha256sum det-1/OpenRA.Mods.RealIP.dll det-2/OpenRA.Mods.RealIP.dll
+          test "$(sha256sum det-1/OpenRA.Mods.RealIP.dll | cut -d' ' -f1)" \
+            = "$(sha256sum det-2/OpenRA.Mods.RealIP.dll | cut -d' ' -f1)"
+          echo "DETERMINISTIC: both builds identical"
+
+      - name: Integration smoke (the release's dedicated server, overlay mod, PROXY v2 client)
+        run: |
+          set -euo pipefail
+          OPENRA_DIR="$PWD/squashfs-root/usr/lib/openra"
+          cp det-1/OpenRA.Mods.RealIP.dll "$OPENRA_DIR/"
+
+          # Overlay mod: copy the release's ra mod dir, two mod.yaml edits.
+          mkdir -p /tmp/realip
+          cp -a "$OPENRA_DIR/mods/ra" /tmp/realip/ra
+          sed -i 's/^Assemblies: OpenRA.Mods.Common.dll, OpenRA.Mods.Cnc.dll$/Assemblies: OpenRA.Mods.Common.dll, OpenRA.Mods.Cnc.dll, OpenRA.Mods.RealIP.dll/' /tmp/realip/ra/mod.yaml
+          sed -i '0,/^ServerTraits:/s/^ServerTraits:/ServerTraits:\n\tRealIPFrontDoor/' /tmp/realip/ra/mod.yaml
+          grep -q 'OpenRA.Mods.Common.dll, OpenRA.Mods.Cnc.dll, OpenRA.Mods.RealIP.dll' /tmp/realip/ra/mod.yaml
+          grep -q $'^\tRealIPFrontDoor$' /tmp/realip/ra/mod.yaml
+
+          # The server: engine on the internal port 11234, front door on 1234,
+          # the loopback address of this runner trusted. Logs go to
+          # $HOME/.config/openra/Logs/.
+          export REALIP_LISTEN_PORT=1234
+          export REALIP_UPSTREAM_PORT=11234
+          export REALIP_TRUSTED="127.0.0.1/32"
+          "$PWD/squashfs-root/AppRun" --server \
+            Game.Mod=/tmp/realip/ra \
+            Server.ListenPort=11234 \
+            Server.AdvertiseOnline=False \
+            Server.Name=realip-smoke > server-stdout.log 2>&1 &
+          SERVER_PID=$!
+
+          # The engine takes a while to load the mod; wait for the front door.
+          for i in $(seq 1 60); do
+            if python3 -c 'import socket; s=socket.create_connection(("127.0.0.1", 1234), 2)' 2>/dev/null; then
+              break
+            fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "the dedicated server exited early:" >&2
+              tail -20 server-stdout.log >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          # A trusted peer that sends no header must fail closed.
+          python3 - <<'PY'
+          import socket, time
+          s = socket.create_connection(("127.0.0.1", 1234), 5)
+          s.settimeout(10)
+          time.sleep(1)
+          s.sendall(b"NOT A PROXY HEADER\r\n")
+          # The door closes the connection with unread data in flight, so
+          # the client may see a reset rather than a clean close: both mean
+          # the door refused us. Only a still-open connection (data or a
+          # hang) would be a failure.
+          try:
+              data = s.recv(64)
+              assert data == b"", f"trusted peer without a header was not closed (got {data!r})"
+          except ConnectionResetError:
+              pass
+          s.close()
+          print("fail-closed OK: trusted peer without a header is closed")
+          PY
+
+          # A trusted PROXY v2 client must be forwarded and logged with the
+          # claimed source (a full client join needs the game client; that is
+          # the operator's join test).
+          python3 - <<'PY'
+          import socket, struct, time
+          s = socket.create_connection(("127.0.0.1", 1234), 5)
+          body = (socket.inet_aton("203.0.113.10") + socket.inet_aton("198.51.100.7")
+                  + struct.pack(">HH", 4444, 1234))
+          header = (b"\r\n\r\n\x00\r\nQUIT\n"
+                    + struct.pack(">BBH", 0x21, 0x11, len(body)) + body)
+          s.sendall(header)
+          time.sleep(3)
+          data = s.recv(4096)
+          assert data, "the engine's handshake never reached the client"
+          assert b"mod" in data or len(data) > 100, f"unexpected handshake: {data[:40]!r}"
+          s.close()
+          print("PROXY v2 OK: forwarded, engine handshake received")
+          PY
+
+          # The server log must hold the realip lines.
+          sleep 1
+          LOG="$HOME/.config/openra/Logs/dedicated-server.log"
+          test -f "$LOG"
+          grep -q "realip: front door listening on" "$LOG"
+          grep -q "failed the PROXY header" "$LOG"
+          grep -q "PROXY v2 from .* says the client is 203.0.113.10:4444" "$LOG"
+          echo "integration smoke OK: realip log lines present"
+          grep "realip:" "$LOG"
+
+          kill "$SERVER_PID" 2>/dev/null || true

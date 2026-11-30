@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup>
+    <!-- Reproducible builds: same sources + same SDK + same reference assemblies = same bytes. -->
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <WarningLevel>4</WarningLevel>
+    <!-- The reference OpenRA assemblies live in an extracted, size- and SHA-256-verified
+         release AppImage. CI sets this; local builds pass -p:OpenRADir=... -->
+    <OpenRADir Condition="'$(OpenRADir)' == ''">$(MSBuildThisFileDirectory)openra-ref/squashfs-root/usr/lib/openra</OpenRADir>
+  </PropertyGroup>
+</Project>
