@@ -70,6 +70,7 @@ jobs:
           cp det-1/OpenRA.Mods.RealIP.dll "$OPENRA_DIR/"
 
           # Overlay mod: copy the release's ra mod dir, two mod.yaml edits.
+          mkdir -p /tmp/realip
           cp -a "$OPENRA_DIR/mods/ra" /tmp/realip/ra
           sed -i 's/^Assemblies: OpenRA.Mods.Common.dll, OpenRA.Mods.Cnc.dll$/Assemblies: OpenRA.Mods.Common.dll, OpenRA.Mods.Cnc.dll, OpenRA.Mods.RealIP.dll/' /tmp/realip/ra/mod.yaml
           sed -i '0,/^ServerTraits:/s/^ServerTraits:/ServerTraits:\n\tRealIPFrontDoor/' /tmp/realip/ra/mod.yaml
