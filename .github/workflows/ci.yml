@@ -90,6 +90,19 @@ jobs:
             Server.Name=realip-smoke > server-stdout.log 2>&1 &
           SERVER_PID=$!
 
+          # The engine takes a while to load the mod; wait for the front door.
+          for i in $(seq 1 60); do
+            if python3 -c 'import socket; s=socket.create_connection(("127.0.0.1", 1234), 2)' 2>/dev/null; then
+              break
+            fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "the dedicated server exited early:" >&2
+              tail -20 server-stdout.log >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
           # A trusted peer that sends no header must fail closed.
           python3 - <<'PY'
           import socket, time
