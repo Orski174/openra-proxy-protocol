@@ -18,6 +18,7 @@ using System;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
 
@@ -102,6 +103,7 @@ namespace ProxyProtocol.Tests
 				Send(client, "PROXY UNKNOWN\r\n");
 				var header = task.Result;
 				Assert.Equal(peer, header.Source);
+				Assert.Equal(ProxyHeaderKind.UnknownAddress, header.Kind);
 			}
 		}
 
@@ -118,7 +120,7 @@ namespace ProxyProtocol.Tests
 				// that must fail closed, not wait forever.
 				Send(client, "PROXY X\r\n");
 				client.Shutdown(SocketShutdown.Send);
-				Assert.ThrowsAny<Exception>(() => task.GetAwaiter().GetResult());
+				Assert.Throws<ProxyProtocolException>(() => task.GetAwaiter().GetResult());
 			}
 		}
 
@@ -182,6 +184,7 @@ namespace ProxyProtocol.Tests
 				Send(client, TestAddresses.V2Local());
 				var header = task.Result;
 				Assert.Equal(peer, header.Source);
+				Assert.Equal(ProxyHeaderKind.Local, header.Kind);
 			}
 		}
 
@@ -196,6 +199,7 @@ namespace ProxyProtocol.Tests
 				Send(client, TestAddresses.V2(0x01, 0x00, new byte[0], new byte[0], 0, 0));
 				var header = task.Result;
 				Assert.Equal(peer, header.Source);
+				Assert.Equal(ProxyHeaderKind.UnknownAddress, header.Kind);
 			}
 		}
 
@@ -284,6 +288,29 @@ namespace ProxyProtocol.Tests
 			{
 				var task = Task.Run(() => Read(server, peer, timeoutMs: 400));
 				Send(client, "PROXY TCP4 203.0.113.10 198.51.100.7 1 2\r"); // one byte short
+				Assert.Throws<ProxyProtocolException>(() => task.GetAwaiter().GetResult());
+			}
+		}
+
+		[Fact]
+		public void OverallBudgetAppliesToTheWholeHeaderNotEachRead()
+		{
+			var (server, client, peer) = ConnectPair();
+			using (server)
+			using (client)
+			{
+				var task = Task.Run(() => Read(server, peer, timeoutMs: 1000));
+				// Drip the header slowly. Every individual gap is well inside
+				// the budget, so a fresh timeout per Receive would let it
+				// through; the whole-header budget must fail closed long
+				// before the header is complete.
+				Send(client, "PROXY TCP4 203.0.113.");
+				Thread.Sleep(400);
+				Send(client, "10 198.51.100.7");
+				Thread.Sleep(400);
+				Send(client, " 1 2\r");
+				Thread.Sleep(400);
+				Send(client, "\n");
 				Assert.Throws<ProxyProtocolException>(() => task.GetAwaiter().GetResult());
 			}
 		}

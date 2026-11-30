@@ -84,9 +84,9 @@ namespace ProxyProtocol.Tests
 				// local endpoint; the door must have mapped it to the claimed
 				// source, and the mapping is consumed exactly once.
 				var upstreamPeer = LastSeenEndpoint();
-				Assert.True(door.TryTake(upstreamPeer.Port, out var real));
+				Assert.True(door.TryTake(upstreamPeer, out var real));
 				Assert.Equal(TestAddresses.DocV4a, real.Address.ToString());
-				Assert.False(door.TryTake(upstreamPeer.Port, out _));
+				Assert.False(door.TryTake(upstreamPeer, out _));
 			}
 			finally
 			{
@@ -105,7 +105,7 @@ namespace ProxyProtocol.Tests
 
 				WaitForPayload("payload");
 				var upstreamPeer = LastSeenEndpoint();
-				Assert.True(door.TryTake(upstreamPeer.Port, out var real));
+				Assert.True(door.TryTake(upstreamPeer, out var real));
 				Assert.Equal(TestAddresses.DocV4b, real.Address.ToString());
 			}
 			finally
@@ -134,7 +134,7 @@ namespace ProxyProtocol.Tests
 
 					var upstreamPeer = LastSeenEndpoint();
 					// The untrusted peer keeps its own address.
-					Assert.True(door.TryTake(upstreamPeer.Port, out var real));
+					Assert.True(door.TryTake(upstreamPeer, out var real));
 					Assert.Equal(IPAddress.Loopback, real.Address);
 				}
 				finally
@@ -218,15 +218,249 @@ namespace ProxyProtocol.Tests
 				WaitForPayload("x");
 
 				var upstreamPeer = LastSeenEndpoint();
-				Assert.True(door.TryTake(upstreamPeer.Port, out var first));
+				Assert.True(door.TryTake(upstreamPeer, out var first));
 				Assert.Equal(TestAddresses.DocV4a, first.Address.ToString());
 				// A second join attempt through the same (now consumed) port
 				// must not resolve: the mapping is per connection.
-				Assert.False(door.TryTake(upstreamPeer.Port, out _));
+				Assert.False(door.TryTake(upstreamPeer, out _));
 			}
 			finally
 			{
 				client.Close();
+			}
+		}
+
+		[Fact]
+		public void V2LocalHealthCheckIsClosedWithoutReachingTheEngine()
+		{
+			var client = Connect();
+			try
+			{
+				client.Send(TestAddresses.V2Local(), SocketFlags.None);
+
+				Assert.True(WaitForClose(client));
+				Assert.Empty(upstream.SeenPayloads);
+				Assert.Empty(SeenEndpoints());
+			}
+			finally
+			{
+				client.Close();
+			}
+		}
+
+		[Fact]
+		public void V1UnknownHeaderFailsClosed()
+		{
+			var client = Connect();
+			try
+			{
+				client.Send(Encoding.ASCII.GetBytes("PROXY UNKNOWN\r\n"), SocketFlags.None);
+
+				Assert.True(WaitForClose(client));
+				Assert.Empty(upstream.SeenPayloads);
+				Assert.Empty(SeenEndpoints());
+			}
+			finally
+			{
+				client.Close();
+			}
+		}
+
+		[Fact]
+		public void UpstreamCloseEndsTheWholeRelay()
+		{
+			// An "engine" that closes every connection immediately: the
+			// relay must end for the client too, without the client having
+			// to send anything - a kicked or banned player must be
+			// disconnected at the TCP level right away.
+			using (var closingUpstream = new ClosingServer())
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.Loopback, 0), IPAddress.Loopback, closingUpstream.Port,
+				new CidrSet(new[] { "127.0.0.1/32" }), IsBanned, "127.0.0.1/32 (tests)"))
+			{
+				var client = Connect(door);
+				try
+				{
+					var header = TestAddresses.V2(0x01, 0x11,
+						TestAddresses.V4Bytes(TestAddresses.DocV4a), TestAddresses.V4Bytes("198.51.100.7"), 40005,
+						(ushort)((IPEndPoint)door.ListenEndPoint).Port);
+					client.Send(header, SocketFlags.None);
+
+					// The engine closed; the client must see the connection
+					// end without sending anything further.
+					Assert.True(WaitForClose(client));
+					Assert.Equal(1, closingUpstream.SeenConnections);
+				}
+				finally
+				{
+					client.Close();
+				}
+			}
+		}
+
+		[Fact]
+		public void IdleConnectionIsDroppedAfterTheIdleTimeout()
+		{
+			var options = new FrontDoorOptions { IdleTimeoutMs = 500 };
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.Loopback, 0), IPAddress.Loopback, upstream.Port,
+				new CidrSet(new[] { "127.0.0.1/32" }), IsBanned, "127.0.0.1/32 (tests)", options))
+			{
+				var client = Connect(door);
+				try
+				{
+					var header = TestAddresses.V2(0x01, 0x11,
+						TestAddresses.V4Bytes(TestAddresses.DocV4a), TestAddresses.V4Bytes("198.51.100.7"), 40006,
+						(ushort)((IPEndPoint)door.ListenEndPoint).Port);
+					client.Send(header, SocketFlags.None);
+
+					// Nothing more is sent: the idle timeout must end the
+					// relay and close both sides.
+					Assert.True(WaitForClose(client));
+				}
+				finally
+				{
+					client.Close();
+				}
+			}
+		}
+
+		[Fact]
+		public void ConnectionOverTheCapIsRefusedGracefully()
+		{
+			var options = new FrontDoorOptions { MaxConnections = 1 };
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.Loopback, 0), IPAddress.Loopback, upstream.Port,
+				new CidrSet(new[] { "127.0.0.1/32" }), IsBanned, "127.0.0.1/32 (tests)", options))
+			{
+				var first = Connect(door);
+				try
+				{
+					var header = TestAddresses.V2(0x01, 0x11,
+						TestAddresses.V4Bytes(TestAddresses.DocV4a), TestAddresses.V4Bytes("198.51.100.7"), 40007,
+						(ushort)((IPEndPoint)door.ListenEndPoint).Port);
+					first.Send(header, SocketFlags.None);
+					first.Send(Encoding.ASCII.GetBytes("one"), SocketFlags.None);
+					WaitForPayload("one");
+
+					// The slot is held for as long as the first relay lives,
+					// so the next connection is refused at the door - closed
+					// gracefully, never reaching the engine.
+					var second = Connect(door);
+					try
+					{
+						Assert.True(WaitForClose(second));
+						Assert.Equal(1, SeenEndpoints().Length);
+						Assert.Equal(1, upstream.SeenPayloads.Count);
+					}
+					finally
+					{
+						second.Close();
+					}
+				}
+				finally
+				{
+					first.Close();
+				}
+			}
+		}
+
+		[Fact]
+		public void ConnectionOverThePerAddressCapIsRefusedGracefully()
+		{
+			var options = new FrontDoorOptions { MaxConnectionsPerIp = 1 };
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.Loopback, 0), IPAddress.Loopback, upstream.Port,
+				new CidrSet(new[] { "127.0.0.1/32" }), IsBanned, "127.0.0.1/32 (tests)", options))
+			{
+				var first = Connect(door);
+				try
+				{
+					var header = TestAddresses.V2(0x01, 0x11,
+						TestAddresses.V4Bytes(TestAddresses.DocV4a), TestAddresses.V4Bytes("198.51.100.7"), 40008,
+						(ushort)((IPEndPoint)door.ListenEndPoint).Port);
+					first.Send(header, SocketFlags.None);
+					first.Send(Encoding.ASCII.GetBytes("one"), SocketFlags.None);
+					WaitForPayload("one");
+
+					// Same loopback address, same per-address cap.
+					var second = Connect(door);
+					try
+					{
+						Assert.True(WaitForClose(second));
+						Assert.Equal(1, SeenEndpoints().Length);
+					}
+					finally
+					{
+						second.Close();
+					}
+				}
+				finally
+				{
+					first.Close();
+				}
+			}
+		}
+
+		[Fact]
+		public void DualModeListenerNormalisesIPv4Peers()
+		{
+			// An IPv6 wildcard listener with dual-mode sockets: an IPv4
+			// client arrives as ::ffff:127.0.0.1, and every downstream
+			// consumer (trust check, mapping, ban check, logs) must see the
+			// dotted-quad form the ban lists use.
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.IPv6Any, 0), IPAddress.Loopback, upstream.Port,
+				new CidrSet(new[] { "127.0.0.1/32" }), IsBanned, "127.0.0.1/32 (tests)"))
+			{
+				var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+				client.Connect(new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)door.ListenEndPoint).Port));
+				try
+				{
+					var header = TestAddresses.V2(0x01, 0x11,
+						TestAddresses.V4Bytes(TestAddresses.DocV4a), TestAddresses.V4Bytes("198.51.100.7"), 40009,
+						(ushort)((IPEndPoint)door.ListenEndPoint).Port);
+					client.Send(header, SocketFlags.None);
+					client.Send(Encoding.ASCII.GetBytes("dual"), SocketFlags.None);
+
+					WaitForPayload("dual");
+					var upstreamPeer = LastSeenEndpoint();
+					Assert.True(door.TryTake(upstreamPeer, out var real));
+					Assert.Equal(TestAddresses.DocV4a, real.Address.ToString());
+				}
+				finally
+				{
+					client.Close();
+				}
+			}
+		}
+
+		[Fact]
+		public void UntrustedDualModePeerGetsADottedFallbackAddress()
+		{
+			// The fallback for a v4 peer on a dual-mode listener must be the
+			// plain IPv4 loopback, not ::ffff:127.0.0.1: otherwise the lobby
+			// record and any ban made from it miss the ban lists.
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.IPv6Any, 0), IPAddress.Loopback, upstream.Port,
+				new CidrSet(new string[0]), IsBanned, "(none)"))
+			{
+				var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+				client.Connect(new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)door.ListenEndPoint).Port));
+				try
+				{
+					client.Send(Encoding.ASCII.GetBytes("raw"), SocketFlags.None);
+
+					WaitForPayload("raw");
+					var upstreamPeer = LastSeenEndpoint();
+					Assert.True(door.TryTake(upstreamPeer, out var real));
+					Assert.Equal(AddressFamily.InterNetwork, real.Address.AddressFamily);
+					Assert.Equal("127.0.0.1", real.Address.ToString());
+				}
+				finally
+				{
+					client.Close();
+				}
 			}
 		}
 
@@ -290,14 +524,19 @@ namespace ProxyProtocol.Tests
 			{
 				try
 				{
-					socket.ReceiveTimeout = 100;
+					socket.ReceiveTimeout = 250;
 					var n = socket.Receive(buffer, SocketFlags.None);
 					if (n == 0)
 						return true;
 				}
-				catch (SocketException)
+				catch (SocketException e)
 				{
-					return true; // reset: the door closed it
+					// A reset or abort means the door closed the connection.
+					// A receive timeout is NOT a close: the door may still
+					// be waiting for us to speak, so keep polling.
+					if (e.SocketErrorCode == SocketError.ConnectionReset
+						|| e.SocketErrorCode == SocketError.ConnectionAborted)
+						return true;
 				}
 			}
 

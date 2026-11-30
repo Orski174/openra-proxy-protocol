@@ -36,14 +36,38 @@ namespace ProxyProtocol
 		V2 = 2,
 	}
 
+	/// <summary>What kind of peer a PROXY header announces. Only
+	/// <see cref="ProxyHeaderKind.Forwarded"/> headers carry a client
+	/// address worth forwarding; everything else is closed fail-closed by
+	/// the front door so a fallback address can never be stamped into a
+	/// lobby record or end up in a ban list.</summary>
+	public enum ProxyHeaderKind
+	{
+		/// <summary>The header forwards a real client address.</summary>
+		Forwarded = 0,
+
+		/// <summary>A v2 LOCAL connection: a health check or a connection
+		/// the proxy makes for itself. There is no forwarded client.</summary>
+		Local = 1,
+
+		/// <summary>A v1 UNKNOWN or a v2 PROXY/UNSPEC header: no usable
+		/// client address, and unlike LOCAL it is not an expected probe.</summary>
+		UnknownAddress = 2,
+	}
+
 	/// <summary>A successfully parsed PROXY header.</summary>
 	public sealed class ProxyHeader
 	{
 		/// <summary>The address the header claims the client really came
-		/// from. For LOCAL/UNKNOWN headers this is the peer's own address.</summary>
+		/// from. For LOCAL/UNKNOWN headers this is the peer's own address;
+		/// see <see cref="Kind"/>.</summary>
 		public IPEndPoint Source;
 
 		public ProxyProtocolVersion Version;
+
+		/// <summary>Whether <see cref="Source"/> is a forwarded client
+		/// address or a fallback (the peer's own).</summary>
+		public ProxyHeaderKind Kind;
 
 		public override string ToString() => $"{Source} (PROXY v{(int)Version})";
 	}
@@ -55,7 +79,8 @@ namespace ProxyProtocol
 	/// (a trust check); the reader itself never asks. It reads exactly the
 	/// header bytes, never more, so whatever the client sends after the
 	/// header is left for the normal connection to consume. It bounds the
-	/// header size and applies a receive timeout, and it fails closed: any
+	/// header size and applies one overall time budget to the whole header
+	/// (not a fresh timeout per Receive), and it fails closed: any
 	/// malformed, truncated, oversized or unsupported header throws.
 	/// </summary>
 	public static class ProxyHeaderReader
@@ -84,7 +109,13 @@ namespace ProxyProtocol
 		/// connection untouched.
 		/// </summary>
 		/// <param name="peer">The TCP peer's endpoint, used as the source for
-		/// LOCAL/UNKNOWN headers and for the error messages.</param>
+		/// LOCAL/UNKNOWN headers and for the error messages. It is
+		/// normalised first: a dual-mode listener reports IPv4 peers as
+		/// ::ffff:a.b.c.d, and every downstream consumer (trust checks,
+		/// mappings, ban checks, logs) expects the plain dotted form.</param>
+		/// <param name="timeoutMs">The overall time budget for the whole
+		/// header, not per Receive: a trusted peer dribbling one byte at a
+		/// time must still fail closed.</param>
 		public static ProxyHeader Read(Socket socket, IPEndPoint peer, int timeoutMs = DefaultTimeoutMs)
 		{
 			if (socket == null)
@@ -92,11 +123,16 @@ namespace ProxyProtocol
 			if (peer == null)
 				throw new ArgumentNullException(nameof(peer));
 
+			peer = NormalizePeer(peer);
 			var previousTimeout = socket.ReceiveTimeout;
+			// One budget for the entire header, applied before every
+			// blocking read, so the sum of many short reads cannot stretch
+			// the handshake indefinitely.
+			var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
 			try
 			{
-				socket.ReceiveTimeout = timeoutMs;
-				return ReadWithTimeout(socket, peer);
+				ArmTimeout(socket, deadline, peer);
+				return ReadWithTimeout(socket, peer, deadline);
 			}
 			catch (SocketException e)
 			{
@@ -114,24 +150,49 @@ namespace ProxyProtocol
 			}
 		}
 
-		static ProxyHeader ReadWithTimeout(Socket socket, IPEndPoint peer)
+		/// <summary>Give the socket exactly the time that is left of the
+		/// header's overall budget before the next blocking read.</summary>
+		static void ArmTimeout(Socket socket, DateTime deadline, IPEndPoint peer)
 		{
-			var prefix = ReadExact(socket, 12, peer);
+			var remaining = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+			if (remaining <= 0)
+				throw new ProxyProtocolException(
+					$"The PROXY header from {peer} did not arrive within its overall time budget.");
+
+			try { socket.ReceiveTimeout = Math.Max(1, remaining); }
+			catch { /* the socket may already be closed */ }
+		}
+
+		/// <summary>Normalise an IPv4-mapped IPv6 endpoint to plain IPv4.</summary>
+		internal static IPEndPoint NormalizePeer(IPEndPoint endpoint)
+		{
+			var address = endpoint.Address;
+			if (address.IsIPv4MappedOnIPv6())
+				address = address.MapToIPv4();
+
+			return ReferenceEquals(address, endpoint.Address) ? endpoint : new IPEndPoint(address, endpoint.Port);
+		}
+
+		static ProxyHeader ReadWithTimeout(Socket socket, IPEndPoint peer, DateTime deadline)
+		{
+			ArmTimeout(socket, deadline, peer);
+			var prefix = ReadExact(socket, 12, peer, deadline);
 
 			if (StartsWith(prefix, V2Signature))
-				return ReadV2(socket, prefix, peer);
+				return ReadV2(socket, prefix, peer, deadline);
 
 			if (StartsWith(prefix, V1Prefix))
-				return ReadV1(socket, prefix, peer);
+				return ReadV1(socket, prefix, peer, deadline);
 
 			throw new ProxyProtocolException(
 				$"Peer {peer} is trusted to send a PROXY header but sent something that is neither v1 nor v2.");
 		}
 
-		static ProxyHeader ReadV2(Socket socket, byte[] signature, IPEndPoint peer)
+		static ProxyHeader ReadV2(Socket socket, byte[] signature, IPEndPoint peer, DateTime deadline)
 		{
 			// signature = the 12-byte v2 signature; read ver_cmd, fam, len next.
-			var head = ReadExact(socket, 4, peer);
+			ArmTimeout(socket, deadline, peer);
+			var head = ReadExact(socket, 4, peer, deadline);
 			var version = (byte)(head[0] >> 4);
 			var command = (byte)(head[0] & 0x0F);
 			var family = head[1];
@@ -143,12 +204,13 @@ namespace ProxyProtocol
 				throw new ProxyProtocolException(
 					$"PROXY v2 header from {peer} is {length} bytes; the limit is {MaxV2BodyLength}.");
 
-			var body = ReadExact(socket, length, peer);
+			var body = ReadExact(socket, length, peer, deadline);
 
 			// LOCAL: a health check or a connection the proxy makes for
-			// itself. There is no forwarded client, so the peer is the client.
+			// itself. There is no forwarded client, so the peer is the
+			// client. The caller closes it without forwarding.
 			if (command == 0x00)
-				return new ProxyHeader { Source = peer, Version = ProxyProtocolVersion.V2 };
+				return new ProxyHeader { Source = peer, Version = ProxyProtocolVersion.V2, Kind = ProxyHeaderKind.Local };
 
 			if (command != 0x01)
 				throw new ProxyProtocolException($"Unsupported PROXY v2 command 0x{command:X} from {peer}.");
@@ -161,7 +223,7 @@ namespace ProxyProtocol
 						throw new ProxyProtocolException($"Truncated PROXY v2 TCP4 header from {peer}.");
 					var source = new IPAddress(CopyOf(body, 0, 4));
 					var port = (body[8] << 8) | body[9];
-					return new ProxyHeader { Source = new IPEndPoint(source, port), Version = ProxyProtocolVersion.V2 };
+					return new ProxyHeader { Source = new IPEndPoint(source, port), Version = ProxyProtocolVersion.V2, Kind = ProxyHeaderKind.Forwarded };
 				}
 
 				case 0x21: // TCP6: src(16) dst(16) sport(2) dport(2)
@@ -172,11 +234,11 @@ namespace ProxyProtocol
 					if (source.IsIPv4MappedOnIPv6())
 						source = source.MapToIPv4();
 					var port = (body[32] << 8) | body[33];
-					return new ProxyHeader { Source = new IPEndPoint(source, port), Version = ProxyProtocolVersion.V2 };
+					return new ProxyHeader { Source = new IPEndPoint(source, port), Version = ProxyProtocolVersion.V2, Kind = ProxyHeaderKind.Forwarded };
 				}
 
 				case 0x00: // UNSPEC: no meaningful address
-					return new ProxyHeader { Source = peer, Version = ProxyProtocolVersion.V2 };
+					return new ProxyHeader { Source = peer, Version = ProxyProtocolVersion.V2, Kind = ProxyHeaderKind.UnknownAddress };
 
 				default:
 					throw new ProxyProtocolException(
@@ -184,13 +246,13 @@ namespace ProxyProtocol
 			}
 		}
 
-		static ProxyHeader ReadV1(Socket socket, byte[] start, IPEndPoint peer)
+		static ProxyHeader ReadV1(Socket socket, byte[] start, IPEndPoint peer, DateTime deadline)
 		{
 			// The 12 bytes we already read may contain the whole line, so
 			// scan them for CRLF before reading more.
 			var line = FindLineEnd(start) >= 0
 				? CutTo(start, FindLineEnd(start))
-				: ReadLineContinuation(socket, start, peer);
+				: ReadLineContinuation(socket, start, peer, deadline);
 
 			var text = Encoding.ASCII.GetString(line, 0, line.Length - 2); // strip CRLF
 			var fields = text.Split(' ');
@@ -199,7 +261,7 @@ namespace ProxyProtocol
 
 			var protocol = fields[1];
 			if (protocol == "UNKNOWN")
-				return new ProxyHeader { Source = peer, Version = ProxyProtocolVersion.V1 };
+				return new ProxyHeader { Source = peer, Version = ProxyProtocolVersion.V1, Kind = ProxyHeaderKind.UnknownAddress };
 
 			if (fields.Length < 6)
 				throw new ProxyProtocolException($"Malformed PROXY v1 header from {peer}.");
@@ -225,10 +287,10 @@ namespace ProxyProtocol
 			if (!int.TryParse(fields[4], out port) || port < 0 || port > 65535)
 				throw new ProxyProtocolException($"Unparsable PROXY v1 source port from {peer}.");
 
-			return new ProxyHeader { Source = new IPEndPoint(address, port), Version = ProxyProtocolVersion.V1 };
+			return new ProxyHeader { Source = new IPEndPoint(address, port), Version = ProxyProtocolVersion.V1, Kind = ProxyHeaderKind.Forwarded };
 		}
 
-		static byte[] ReadLineContinuation(Socket socket, byte[] start, IPEndPoint peer)
+		static byte[] ReadLineContinuation(Socket socket, byte[] start, IPEndPoint peer, DateTime deadline)
 		{
 			// Byte by byte up to the v1 limit, so a peer can never push us
 			// past it by withholding the CRLF.
@@ -242,6 +304,7 @@ namespace ProxyProtocol
 					throw new ProxyProtocolException(
 						$"PROXY v1 header from {peer} exceeds {MaxV1HeaderLength} bytes.");
 
+				ArmTimeout(socket, deadline, peer);
 				var n = socket.Receive(buffer, length, 1, SocketFlags.None);
 				if (n == 0)
 					throw new ProxyProtocolException(
@@ -271,7 +334,7 @@ namespace ProxyProtocol
 			return line;
 		}
 
-		static byte[] ReadExact(Socket socket, int count, IPEndPoint peer)
+		static byte[] ReadExact(Socket socket, int count, IPEndPoint peer, DateTime deadline)
 		{
 			if (count == 0)
 				return Array.Empty<byte>();
@@ -280,6 +343,7 @@ namespace ProxyProtocol
 			var received = 0;
 			while (received < count)
 			{
+				ArmTimeout(socket, deadline, peer);
 				var n = socket.Receive(buffer, received, count - received, SocketFlags.None);
 				if (n == 0)
 					throw new ProxyProtocolException(

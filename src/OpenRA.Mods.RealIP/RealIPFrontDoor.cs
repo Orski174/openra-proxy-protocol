@@ -18,6 +18,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
 using OpenRA;
 using OpenRA.Network;
 using OpenRA.Server;
@@ -39,9 +40,23 @@ namespace OpenRA.Mods.RealIP
 	///  - IPAddress, the full address the ban and temp-ban lists match;
 	///  - AnonymizedIPAddress, only when the server shares anonymised IPs;
 	///  - Location, only when GeoIP is enabled.
-	/// A client whose mapping is missing (only a bug can cause that, since
-	/// every accepted connection is mapped before a byte is forwarded) is
-	/// kicked on the next tick.
+	///
+	/// A client is kicked on the next tick when:
+	///  - no mapping exists for its connection (a bug, or a connection that
+	///    did not come through the front door - see below);
+	///  - its address is banned or temp-banned (defence in depth: the front
+	///    door checked the same list before forwarding, but bans can change
+	///    between there and here);
+	///  - its address would be a fallback one (loopback or a trusted
+	///    proxy's): temp-banning such a record would lock out the proxy or
+	///    the host itself, so failing closed here is the only safe option.
+	///
+	/// Only the front door's own outbound sockets reach the engine with a
+	/// mapping, and they all originate on loopback; the mapping is keyed on
+	/// the full upstream local endpoint and exists only while that socket
+	/// lives. A direct connection to the engine's internal port - from a
+	/// cluster neighbour, a sidecar or the LAN - therefore gets no mapping
+	/// and is kicked; firewall the internal port as well (see the README).
 	///
 	/// The engine builds a new Server - and a new set of traits - for every
 	/// game, but the public port must survive between games, so the front
@@ -53,6 +68,10 @@ namespace OpenRA.Mods.RealIP
 		const string UpstreamPortEnv = "REALIP_UPSTREAM_PORT";
 		const string TrustedEnv = "REALIP_TRUSTED";
 		const string MaxPrefixEnv = "REALIP_TRUST_MAX_PREFIX";
+		const string MaxConnectionsEnv = "REALIP_MAX_CONNECTIONS";
+		const string MaxConnectionsPerIpEnv = "REALIP_MAX_CONNECTIONS_PER_IP";
+		const string IdleTimeoutEnv = "REALIP_IDLE_TIMEOUT";
+		const string TotalTimeoutEnv = "REALIP_TOTAL_TIMEOUT";
 
 		static FrontDoor door;
 		static readonly object DoorLock = new object();
@@ -68,13 +87,36 @@ namespace OpenRA.Mods.RealIP
 				if (door == null)
 				{
 					var config = FrontDoorConfig.FromEnvironment();
-					door = FrontDoor.Start(
-						new IPEndPoint(IPAddress.IPv6Any, config.ListenPort),
-						IPAddress.Loopback,
-						config.UpstreamPort,
-						config.Trusted,
-						IsBanned(server),
-						config.TrustedDescription);
+					if (config.UpstreamPort != server.Settings.ListenPort)
+						throw new InvalidOperationException(
+							$"{UpstreamPortEnv} ({config.UpstreamPort}) must equal Server.ListenPort ({server.Settings.ListenPort}): " +
+							"the front door forwards to the engine's own port.");
+
+					// Dual-mode wildcard: IPv4 and IPv6 players on one port.
+					// On a host without IPv6 sockets, fall back to IPv4-only
+					// rather than refusing to start.
+					try
+					{
+						door = FrontDoor.Start(
+							new IPEndPoint(IPAddress.IPv6Any, config.ListenPort),
+							IPAddress.Loopback,
+							config.UpstreamPort,
+							config.Trusted,
+							IsBanned(server),
+							config.TrustedDescription,
+							config.Options);
+					}
+					catch (SocketException)
+					{
+						door = FrontDoor.Start(
+							new IPEndPoint(IPAddress.Any, config.ListenPort),
+							IPAddress.Loopback,
+							config.UpstreamPort,
+							config.Trusted,
+							IsBanned(server),
+							config.TrustedDescription,
+							config.Options);
+					}
 				}
 				else
 				{
@@ -86,7 +128,6 @@ namespace OpenRA.Mods.RealIP
 
 		public void ClientJoined(Server server, Connection conn)
 		{
-			IPEndPoint real;
 			if (door == null)
 			{
 				// ServerStarted always runs first for a dedicated server.
@@ -95,10 +136,45 @@ namespace OpenRA.Mods.RealIP
 				return;
 			}
 
-			var endpoint = conn.EndPoint as IPEndPoint;
-			if (endpoint == null || !door.TryTake(endpoint.Port, out real))
+			var endpoint = Normalize(conn.EndPoint as IPEndPoint);
+			if (endpoint == null || !IPAddress.IsLoopback(endpoint.Address))
+			{
+				// Every connection the front door forwards to the engine
+				// comes from the door's own outbound socket, which binds
+				// loopback. Anything else here is a direct connection to
+				// the internal port; it gets no mapping and is kicked so it
+				// can never claim another player's address.
+				Log.Write("server", $"realip: {conn.EndPoint} did not come through the front door; kicking the client");
+				pendingKicks.Add(conn);
+				return;
+			}
+
+			IPEndPoint real;
+			if (!door.TryTake(endpoint, out real))
 			{
 				Log.Write("server", $"realip: no real-address mapping for {conn.EndPoint}; kicking the client");
+				pendingKicks.Add(conn);
+				return;
+			}
+
+			// Defence in depth: the front door already checked the same
+			// list under this lock, but bans and temp-bans can change
+			// between there and the join.
+			if (IsBanned(server)(real.Address.ToString()))
+			{
+				Log.Write("server", $"realip: {real.Address} is banned; kicking the client");
+				pendingKicks.Add(conn);
+				return;
+			}
+
+			// Never stamp a fallback address (the proxy's own SNAT address
+			// or loopback) into a client record: a temp-ban of that record
+			// would ban the proxy or the host itself and lock every player
+			// out. With the header kinds handled at the door this cannot
+			// happen; if it ever does, fail closed.
+			if (IPAddress.IsLoopback(real.Address) || door.IsTrusted(real.Address))
+			{
+				Log.Write("server", $"realip: refusing to stamp the fallback address {real.Address}; kicking the client");
 				pendingKicks.Add(conn);
 				return;
 			}
@@ -148,6 +224,18 @@ namespace OpenRA.Mods.RealIP
 			};
 		}
 
+		static IPEndPoint Normalize(IPEndPoint endpoint)
+		{
+			if (endpoint == null)
+				return null;
+
+			var address = endpoint.Address;
+			if (address.IsIPv4MappedOnIPv6())
+				address = address.MapToIPv4();
+
+			return ReferenceEquals(address, endpoint.Address) ? endpoint : new IPEndPoint(address, endpoint.Port);
+		}
+
 		/// <summary>Environment-variable configuration, validated up front:
 		/// any problem throws, which fails the server start rather than run
 		/// with a front door that cannot do its job.</summary>
@@ -157,6 +245,7 @@ namespace OpenRA.Mods.RealIP
 			public int UpstreamPort;
 			public CidrSet Trusted;
 			public string TrustedDescription;
+			public FrontDoorOptions Options;
 
 			public static FrontDoorConfig FromEnvironment()
 			{
@@ -191,12 +280,23 @@ namespace OpenRA.Mods.RealIP
 					}
 				}
 
+				var options = new FrontDoorOptions
+				{
+					MaxConnections = ReadCount(MaxConnectionsEnv, 64),
+					MaxConnectionsPerIp = ReadCount(MaxConnectionsPerIpEnv, 8),
+					// Timeouts are configured in seconds; 0 means unlimited.
+					IdleTimeoutMs = ReadSeconds(IdleTimeoutEnv, 300),
+					TotalTimeoutMs = ReadSeconds(TotalTimeoutEnv, 0),
+				};
+				options.Validate();
+
 				var trusted = new CidrSet(entries, maxPrefixV4, maxPrefixV6);
 				return new FrontDoorConfig
 				{
 					ListenPort = listenPort,
 					UpstreamPort = upstreamPort,
 					Trusted = trusted,
+					Options = options,
 					TrustedDescription = trusted.Count == 0
 						? "(none: every peer passes through unparsed; joins keep their own address)"
 						: string.Join(" ", entries) + $", max prefix /{maxPrefixV4} (v4) /{maxPrefixV6} (v6)"
@@ -211,6 +311,32 @@ namespace OpenRA.Mods.RealIP
 					throw new InvalidOperationException($"{name} must be a port number between 1 and 65535; got '{raw ?? "(unset)"}'.");
 
 				return port;
+			}
+
+			static int ReadCount(string name, int defaultValue)
+			{
+				var raw = Environment.GetEnvironmentVariable(name);
+				if (string.IsNullOrWhiteSpace(raw))
+					return defaultValue;
+
+				int value;
+				if (!int.TryParse(raw, out value) || value < 0)
+					throw new InvalidOperationException($"{name} must be a non-negative count (0 disables the cap where that is allowed); got '{raw}'.");
+
+				return value;
+			}
+
+			static int ReadSeconds(string name, int defaultValue)
+			{
+				var raw = Environment.GetEnvironmentVariable(name);
+				if (string.IsNullOrWhiteSpace(raw))
+					return defaultValue;
+
+				int seconds;
+				if (!int.TryParse(raw, out seconds) || seconds < 0 || seconds > int.MaxValue / 1000)
+					throw new InvalidOperationException($"{name} must be a number of seconds between 0 and {int.MaxValue / 1000} (0 means unlimited); got '{raw}'.");
+
+				return seconds * 1000;
 			}
 		}
 	}

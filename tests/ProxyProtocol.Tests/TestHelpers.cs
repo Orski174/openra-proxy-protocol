@@ -160,4 +160,62 @@ namespace ProxyProtocol.Tests
 			catch { /* stopped */ }
 		}
 	}
+
+	/// <summary>A TCP server on loopback that closes every connection it
+	/// accepts: it stands in for an engine that has kicked or banned the
+	/// player, so tests can check that the door ends the relay for the
+	/// client as well.</summary>
+	public sealed class ClosingServer : IDisposable
+	{
+		readonly TcpListener listener;
+		readonly List<TcpClient> accepted = new List<TcpClient>();
+
+		public ClosingServer()
+		{
+			listener = new TcpListener(IPAddress.Loopback, 0);
+			listener.Start();
+			var t = new System.Threading.Thread(AcceptLoop) { IsBackground = true };
+			t.Start();
+		}
+
+		public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+		public int SeenConnections
+		{
+			get
+			{
+				lock (accepted)
+					return accepted.Count;
+			}
+		}
+
+		void AcceptLoop()
+		{
+			while (true)
+			{
+				TcpClient client;
+				try
+				{
+					client = listener.AcceptTcpClient();
+				}
+				catch
+				{
+					break;
+				}
+
+				lock (accepted)
+					accepted.Add(client);
+
+				// Close immediately, like an engine that kicked the player.
+				try { client.Close(); }
+				catch { /* closed */ }
+			}
+		}
+
+		public void Dispose()
+		{
+			try { listener.Stop(); }
+			catch { /* stopped */ }
+		}
+	}
 }

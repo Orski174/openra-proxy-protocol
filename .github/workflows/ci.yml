@@ -107,10 +107,18 @@ jobs:
           python3 - <<'PY'
           import socket, time
           s = socket.create_connection(("127.0.0.1", 1234), 5)
+          s.settimeout(10)
           time.sleep(1)
           s.sendall(b"NOT A PROXY HEADER\r\n")
-          time.sleep(1)
-          assert s.recv(64) == b"", "trusted peer without a header was not closed"
+          # The door closes the connection with unread data in flight, so
+          # the client may see a reset rather than a clean close: both mean
+          # the door refused us. Only a still-open connection (data or a
+          # hang) would be a failure.
+          try:
+              data = s.recv(64)
+              assert data == b"", f"trusted peer without a header was not closed (got {data!r})"
+          except ConnectionResetError:
+              pass
           s.close()
           print("fail-closed OK: trusted peer without a header is closed")
           PY

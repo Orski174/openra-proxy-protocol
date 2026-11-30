@@ -28,16 +28,28 @@ Does:
 - Terminates PROXY v1 and v2 headers on the public port, from trusted
   peers only, and forwards the connection to the engine on an internal port.
 - Maps each forwarded connection to the real client address before any byte
-  moves, so the lobby record is stamped before the lobby first syncs.
+  moves, so the lobby record is stamped before the lobby first syncs. The
+  mapping is keyed on the upstream connection's full local endpoint and
+  exists only while that connection lives, so a connection that did not
+  come through the front door can never claim another player's address.
 - Sets `Session.Client.IPAddress` (the full address the engine's ban and
   temp-ban lists match), `AnonymizedIPAddress` when the server shares
   anonymised IPs, and `Location` when GeoIP is enabled.
 - Applies the engine's ban and temp-ban lists to the real address under the
-  engine's lobby lock, before the engine sees the connection.
+  engine's lobby lock, before the engine sees the connection - and again at
+  join time, so a ban added in between still catches the client.
 - Fails closed: a trusted peer whose header is malformed, truncated,
-  oversized, unsupported or slow is disconnected; an untrusted peer is never
-  parsed and keeps its own address; a missing mapping (a bug) kicks the
-  client on the next tick.
+  oversized, unsupported or slow is disconnected; a header that carries no
+  usable client address (v2 LOCAL health checks, v1 UNKNOWN, v2 UNSPEC) is
+  closed without forwarding, so a fallback address never reaches a lobby
+  record or a ban list; an untrusted peer is never parsed and keeps its own
+  address; a client whose mapping is missing (a bug, or a connection that
+  bypassed the front door) is kicked on the next tick.
+- Bounds its resources: caps on concurrent connections (global and per
+  client address), a connect timeout, an overall header deadline, idle and
+  optional total timeouts on every relay. Anything over a cap is refused
+  gracefully; a resource-limit failure closes one connection, never the
+  server process.
 - Logs every decision as `realip:` lines in the server log.
 
 Doesn't:
@@ -110,6 +122,10 @@ engine derives the mod id from it, and clients must match the version.
 | `REALIP_UPSTREAM_PORT` | The engine's port (set `Server.ListenPort` to the same). Must differ from the listen port. |
 | `REALIP_TRUSTED` | Comma-separated CIDRs of peers allowed to send a PROXY header. Bare addresses are host routes. Empty: nobody is trusted. |
 | `REALIP_TRUST_MAX_PREFIX` | Optional `"<v4 bits>,<v6 bits>"` cap on prefix width, default `32,128`: only host routes. Widen only with a reason. |
+| `REALIP_MAX_CONNECTIONS` | Maximum concurrently relayed connections, default `64`. A connection over the cap is closed at the door and never reaches the engine. |
+| `REALIP_MAX_CONNECTIONS_PER_IP` | Maximum concurrently relayed connections from one client address, default `8`. `0` disables the per-address cap. |
+| `REALIP_IDLE_TIMEOUT` | Seconds a relayed connection may stay silent before both sides are closed, default `300`. `0` disables the idle timeout. |
+| `REALIP_TOTAL_TIMEOUT` | Seconds a relayed connection may live in total, default `0` (unlimited): a game may take as long as it takes; the idle timeout bounds dead connections. |
 
 Any invalid value fails the server start on purpose: a front door that
 cannot do its job must not run half-blind.
@@ -148,6 +164,26 @@ physically arrive from.
   (which is why a non-proxy client never breaks), and the address the lobby
   sees is the peer's own.
 
+### Firewall the engine's internal port
+
+The front door forwards to the engine on the internal port
+(`Server.ListenPort`). The engine itself accepts connections from any
+address that can reach it, so anything that can open a TCP connection to
+the internal port reaches the engine directly, skipping the front door's
+trust checks, header parsing, bans and connection caps. The trait kicks
+such connections at join time (they never come from the front door's
+loopback sockets, so they have no mapping), but a kicked connection was
+still announced and logged - and one that came from loopback could
+otherwise race for another connection's port.
+
+Make the internal port unreachable except from the front door:
+
+- bind or firewall it to loopback (a host firewall rule, a container or
+  pod network policy, or the reverse proxy host's own packet filter);
+- in a clustered or containerised deployment, remember that *anything
+  inside the network* can usually reach the port - the loopback check at
+  join time is the last line of defence, not a substitute for the rule.
+
 ## Measuring the proxy's source address
 
 Don't guess the list; measure it. With the mod installed and
@@ -173,8 +209,8 @@ machines (an anycast/secondary proxy), measure each one.
 - `Server.ShareAnonymizedIPs=True` (a common default) shows players each
   other's anonymised `/24` (`203.0.113.*`) in the player tooltip. Once real
   addresses flow, that is real geography. If that is unwanted, set
-  `ANONYMOUS=False`-equivalent (`Server.ShareAnonymizedIPs=False`); the
-  anonymised field is then left empty.
+  `Server.ShareAnonymizedIPs=False`; the anonymised field is then left
+  empty.
 - `Server.EnableGeoIP=True` shows each player's country to everyone. Keep
   it off unless you want that.
 - The server log keeps full addresses. Back up and retain it like any other
