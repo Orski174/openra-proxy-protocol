@@ -43,10 +43,11 @@ jobs:
 
       - name: Build
         run: |
-          dotnet build src/ProxyProtocol/ProxyProtocol.csproj \
-            src/OpenRA.Mods.RealIP/OpenRA.Mods.RealIP.csproj \
-            tests/ProxyProtocol.Tests/ProxyProtocol.Tests.csproj \
-            -c Release -p:OpenRADir="$PWD/squashfs-root/usr/lib/openra" --nologo
+          for p in src/ProxyProtocol/ProxyProtocol.csproj \
+                   src/OpenRA.Mods.RealIP/OpenRA.Mods.RealIP.csproj \
+                   tests/ProxyProtocol.Tests/ProxyProtocol.Tests.csproj; do
+            dotnet build "$p" -c Release -p:OpenRADir="$PWD/squashfs-root/usr/lib/openra" --nologo
+          done
           dotnet test tests/ProxyProtocol.Tests/ProxyProtocol.Tests.csproj \
             -c Release -m:1 --nologo
 
