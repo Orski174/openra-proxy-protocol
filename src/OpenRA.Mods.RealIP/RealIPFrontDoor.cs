@@ -70,6 +70,7 @@ namespace OpenRA.Mods.RealIP
 		const string MaxPrefixEnv = "REALIP_TRUST_MAX_PREFIX";
 		const string MaxConnectionsEnv = "REALIP_MAX_CONNECTIONS";
 		const string MaxConnectionsPerIpEnv = "REALIP_MAX_CONNECTIONS_PER_IP";
+		const string PerIpV6PrefixEnv = "REALIP_PER_IP_V6_PREFIX";
 		const string IdleTimeoutEnv = "REALIP_IDLE_TIMEOUT";
 		const string TotalTimeoutEnv = "REALIP_TOTAL_TIMEOUT";
 
@@ -284,6 +285,7 @@ namespace OpenRA.Mods.RealIP
 				{
 					MaxConnections = ReadCount(MaxConnectionsEnv, 64),
 					MaxConnectionsPerIp = ReadCount(MaxConnectionsPerIpEnv, 8),
+					MaxConnectionsPerIpV6PrefixBits = ReadPrefixBits(PerIpV6PrefixEnv, 64),
 					// Timeouts are configured in seconds; 0 means unlimited.
 					IdleTimeoutMs = ReadSeconds(IdleTimeoutEnv, 300),
 					TotalTimeoutMs = ReadSeconds(TotalTimeoutEnv, 0),
@@ -337,6 +339,19 @@ namespace OpenRA.Mods.RealIP
 					throw new InvalidOperationException($"{name} must be a number of seconds between 0 and {int.MaxValue / 1000} (0 means unlimited); got '{raw}'.");
 
 				return seconds * 1000;
+			}
+
+			static int ReadPrefixBits(string name, int defaultValue)
+			{
+				var raw = Environment.GetEnvironmentVariable(name);
+				if (string.IsNullOrWhiteSpace(raw))
+					return defaultValue;
+
+				int bits;
+				if (!int.TryParse(raw, out bits) || bits < 0 || bits > 128)
+					throw new InvalidOperationException($"{name} must be a prefix length between 0 and 128 (IPv6 addresses sharing the prefix share one per-address bucket); got '{raw}'.");
+
+				return bits;
 			}
 		}
 	}

@@ -45,13 +45,23 @@ namespace ProxyProtocol
 	///
 	/// Resource behaviour (see <see cref="FrontDoorOptions"/>):
 	///  - a cap on concurrent connections, globally and per client address;
-	///    anything over a cap is refused gracefully at the door;
+	///    the per-address cap is keyed on the real client address a
+	///    trusted peer's header names (in the usual deployment every
+	///    player arrives from the same proxy, so keying on the proxy
+	///    would throttle them all together), on the TCP peer's own
+	///    address for untrusted peers, and on a /64 for IPv6
+	///    (configurable); anything over a cap is refused gracefully at
+	///    the door;
 	///  - a connect timeout to the engine and an overall deadline for the
 	///    header handshake;
-	///  - idle and (optionally) total timeouts on the relay;
+	///  - idle and (optionally) total timeouts on the relay, enforced
+	///    independently of each other;
 	///  - when either relay direction ends, both sockets are closed
 	///    together, so a kicked or half-dead peer cannot hold its thread,
-	///    buffers and file descriptors indefinitely.
+	///    buffers and file descriptors indefinitely; every connection
+	///    runs on dedicated threads (three per connection at most, and
+	///    the cap bounds the connections), never on shared worker
+	///    threads.
 	/// </summary>
 	public sealed class FrontDoor : IDisposable
 	{
@@ -178,7 +188,7 @@ namespace ProxyProtocol
 			Log($"front door listening on {listenEndPoint}, forwarding to {upstreamAddress}:{upstreamPort}, " +
 				$"trusted CIDRs: {(trusted.Count == 0 ? "(none: every peer passes through unparsed)" : trustedDescription)}, " +
 				$"limits: {options.MaxConnections} connections " +
-				$"{(options.MaxConnectionsPerIp > 0 ? $"({options.MaxConnectionsPerIp} per address)" : "(per address: unlimited)")}");
+				$"{(options.MaxConnectionsPerIp > 0 ? $"({options.MaxConnectionsPerIp} per address, IPv6 keyed by /{options.MaxConnectionsPerIpV6PrefixBits})" : "(per address: unlimited)")}");
 
 			acceptThread = new Thread(AcceptLoop) { IsBackground = true, Name = "openra-realip-accept" };
 			acceptThread.Start();
@@ -228,10 +238,15 @@ namespace ProxyProtocol
 					continue;
 				}
 
+				// Trust is decided here, once: the per-address slot for a
+				// trusted peer is taken later, on the real client address
+				// its header names (see ReserveRealSlot).
+				var trustedPeer = trusted.Contains(peer.Address);
+
 				// Reserve the slot here, on the accept thread, so the cap is
 				// exact: a connection beyond it is refused gracefully and
 				// never reaches the engine or a handler thread.
-				if (!ReserveSlot(peer))
+				if (!ReserveSlot(peer, trustedPeer))
 				{
 					Close(client);
 					continue;
@@ -242,16 +257,7 @@ namespace ProxyProtocol
 				// and off the engine's single event thread.
 				var thread = new Thread(() =>
 				{
-					try
-					{
-						Handle(client, peer);
-					}
-					catch (Exception e)
-					{
-						Log($"connection handler error: {e.Message}");
-						try { client.Close(); }
-						catch { /* already closed */ }
-					}
+					Handle(client, peer, trustedPeer);
 				})
 				{ IsBackground = true, Name = "openra-realip-conn" };
 
@@ -266,17 +272,26 @@ namespace ProxyProtocol
 					// exception kill the accept thread - and with it the
 					// whole server process.
 					Log($"cannot start a handler for {peer}: {e.Message}; closing");
-					ReleaseSlot(peer);
+					AbandonSlot(peer, trustedPeer);
 					Close(client);
 				}
 			}
 		}
 
-		/// <summary>Account one connection against the global and
-		/// per-address caps. False means: refuse it gracefully.</summary>
-		bool ReserveSlot(IPEndPoint peer)
+		/// <summary>Account one connection against the global cap, and -
+		/// for a peer we will not parse - against the per-address cap on
+		/// its own address. False means: refuse it gracefully.
+		///
+		/// A trusted peer gets no per-address slot here: the address it
+		/// will be counted under is not the TCP peer's (in the usual
+		/// deployment every player arrives from the same proxy, so a cap
+		/// on the peer would throttle them all together), but the real
+		/// client address the header will name; that slot is taken once
+		/// the header is parsed (see <see cref="ReserveRealSlot"/>).
+		/// Until then the global cap bounds how many half-open handshakes
+		/// a trusted peer can hold.</summary>
+		bool ReserveSlot(IPEndPoint peer, bool trustedPeer)
 		{
-			var key = peer.Address.ToString();
 			lock (connectionLock)
 			{
 				if (activeConnections >= options.MaxConnections)
@@ -285,58 +300,169 @@ namespace ProxyProtocol
 					return false;
 				}
 
-				int perIp;
-				connectionsPerIp.TryGetValue(key, out perIp);
-				if (options.MaxConnectionsPerIp > 0 && perIp >= options.MaxConnectionsPerIp)
-				{
-					Log($"connection limit of {options.MaxConnectionsPerIp} per address reached for {key}; refusing {peer}");
+				if (!trustedPeer && options.MaxConnectionsPerIp > 0
+					&& !TryReservePerIp(PerIpKey(peer.Address), peer.ToString()))
 					return false;
-				}
 
-				connectionsPerIp[key] = perIp + 1;
 				activeConnections++;
 				return true;
 			}
 		}
 
-		void ReleaseSlot(IPEndPoint peer)
+		/// <summary>Take the per-address slot for a trusted peer's real
+		/// client address, after the header has named it. False means the
+		/// address is over the cap: refuse gracefully. The global slot
+		/// must already be held.</summary>
+		bool ReserveRealSlot(IPEndPoint real, IPEndPoint peer)
 		{
-			var key = peer.Address.ToString();
+			var key = PerIpKey(real.Address);
 			lock (connectionLock)
 			{
-				int perIp;
-				if (connectionsPerIp.TryGetValue(key, out perIp))
-				{
-					if (perIp <= 1)
-						connectionsPerIp.Remove(key);
-					else
-						connectionsPerIp[key] = perIp - 1;
-				}
+				if (!TryReservePerIp(key, $"peer {peer}, client {real}"))
+					return false;
+
+				return true;
+			}
+		}
+
+		/// <summary>Take one slot for <paramref name="key"/>. Caller holds
+		/// <see cref="connectionLock"/>. False means the address is over
+		/// the per-address cap.</summary>
+		bool TryReservePerIp(string key, string subject)
+		{
+			int perIp;
+			connectionsPerIp.TryGetValue(key, out perIp);
+			if (perIp >= options.MaxConnectionsPerIp)
+			{
+				Log($"connection limit of {options.MaxConnectionsPerIp} per address reached for {key} ({subject}); refusing");
+				return false;
+			}
+
+			connectionsPerIp[key] = perIp + 1;
+			return true;
+		}
+
+		/// <summary>The per-address cap key. IPv6 addresses sharing the
+		/// configured prefix length share one bucket: an ISP typically
+		/// hands each subscriber a whole /64, so counting full addresses
+		/// would give one subscriber 2^64 chances at the cap. IPv4 is
+		/// keyed on the full address. The "/n" suffix keeps a masked IPv6
+		/// key distinct from any plain address string.</summary>
+		string PerIpKey(IPAddress address)
+		{
+			if (address == null)
+				return null;
+
+			var key = address;
+			if (key.IsIPv4MappedOnIPv6())
+				key = key.MapToIPv4();
+
+			if (key.AddressFamily == AddressFamily.InterNetworkV6
+				&& options.MaxConnectionsPerIpV6PrefixBits < 128)
+			{
+				var bytes = key.GetAddressBytes();
+				MaskPrefix(bytes, options.MaxConnectionsPerIpV6PrefixBits);
+				return $"{new IPAddress(bytes)}/{options.MaxConnectionsPerIpV6PrefixBits}";
+			}
+
+			return key.ToString();
+		}
+
+		static void MaskPrefix(byte[] bytes, int bits)
+		{
+			var fullBytes = bits / 8;
+			var remainder = bits % 8;
+			if (remainder != 0)
+				bytes[fullBytes] &= (byte)(0xFF << (8 - remainder));
+
+			for (var i = remainder == 0 ? fullBytes : fullBytes + 1; i < bytes.Length; i++)
+				bytes[i] = 0;
+		}
+
+		/// <summary>Release what <see cref="ReserveSlot"/> reserved when
+		/// the handler thread never started.</summary>
+		void AbandonSlot(IPEndPoint peer, bool trustedPeer)
+		{
+			lock (connectionLock)
+			{
+				if (!trustedPeer && options.MaxConnectionsPerIp > 0)
+					ReleasePerIpUnderLock(PerIpKey(peer.Address));
 
 				activeConnections--;
 			}
 		}
 
-		void Handle(TcpClient client, IPEndPoint peer)
+		/// <summary>Release one connection's accounting: the per-address
+		/// slot under the key the handler counted it under (null when no
+		/// per-address slot was taken), and the global slot.</summary>
+		void ReleaseSlot(string perIpKey)
 		{
-			try
+			lock (connectionLock)
 			{
-				HandleConnection(client, peer);
-			}
-			finally
-			{
-				ReleaseSlot(peer);
+				if (perIpKey != null)
+					ReleasePerIpUnderLock(perIpKey);
+
+				activeConnections--;
 			}
 		}
 
-		void HandleConnection(TcpClient client, IPEndPoint peer)
+		/// <summary>Give back one per-address slot.</summary>
+		void ReleasePerIp(string key)
 		{
-			client.NoDelay = true;
+			if (key == null)
+				return;
 
-			IPEndPoint real;
+			lock (connectionLock)
+				ReleasePerIpUnderLock(key);
+		}
+
+		/// <summary>Give back one per-address slot. Caller holds
+		/// <see cref="connectionLock"/>.</summary>
+		void ReleasePerIpUnderLock(string key)
+		{
+			int perIp;
+			if (connectionsPerIp.TryGetValue(key, out perIp))
+			{
+				if (perIp <= 1)
+					connectionsPerIp.Remove(key);
+				else
+					connectionsPerIp[key] = perIp - 1;
+			}
+		}
+
+		void Handle(TcpClient client, IPEndPoint peer, bool trustedPeer)
+		{
 			try
 			{
-				if (trusted.Contains(peer.Address))
+				HandleConnection(client, peer, trustedPeer);
+			}
+			catch (Exception e)
+			{
+				// One broken connection must never take the accept loop
+				// down with it.
+				Log($"connection handler error: {e.Message}");
+			}
+			finally
+			{
+				Close(client);
+				ReleaseSlot(null);
+			}
+		}
+
+		void HandleConnection(TcpClient client, IPEndPoint peer, bool trustedPeer)
+		{
+			// The per-address slot this connection holds, under the key it
+			// was counted against (null when none was taken); released in
+			// the finally below, on every path, including an exception.
+			string perIpKey = null;
+
+			TcpClient upstream = null;
+			try
+			{
+				client.NoDelay = true;
+
+				IPEndPoint real;
+				if (trustedPeer)
 				{
 					ProxyHeader header;
 					try
@@ -371,92 +497,155 @@ namespace ProxyProtocol
 
 					real = header.Source;
 					Log($"PROXY v{(int)header.Version} from {peer} says the client is {real}");
+
+					// Now that the header has named the client, take the
+					// per-address slot on the real client address: this is
+					// the cap that must not be shared by everyone behind
+					// the proxy. Over the cap: refuse gracefully.
+					if (options.MaxConnectionsPerIp > 0)
+					{
+						if (!ReserveRealSlot(real, peer))
+						{
+							Close(client);
+							return;
+						}
+
+						perIpKey = PerIpKey(real.Address);
+					}
 				}
 				else
 				{
 					// Never parse an untrusted peer: its bytes flow to the
-					// engine untouched, and its real address is its own.
+					// engine untouched, and its real address is its own -
+					// which is also the address the per-address slot was
+					// taken on at accept.
 					real = peer;
+					if (options.MaxConnectionsPerIp > 0)
+						perIpKey = PerIpKey(peer.Address);
 					Log($"untrusted peer {peer} passes through unparsed");
 				}
+
+				// Ban check, under the host's lock (the OpenRA lobby lock).
+				Func<string, bool> banned;
+				lock (banLock)
+					banned = isBanned;
+				if (banned != null && banned(real.Address.ToString()))
+				{
+					Log($"{real} is banned; closing before the engine sees it");
+					Close(client);
+					return;
+				}
+
+				upstream = ConnectUpstream(real);
+				if (upstream == null)
+				{
+					Close(client);
+					return;
+				}
+
+				upstream.NoDelay = true;
+
+				// The engine sees the upstream connection's local endpoint as the
+				// client endpoint, so key the mapping on that full endpoint -
+				// address and port, not the port alone: a connection that did
+				// not come from the front door's own outbound socket must never
+				// be able to claim another player's address by port collision.
+				// Record it before any byte moves so the trait can stamp the
+				// lobby record before the lobby first syncs.
+				var local = Normalize((IPEndPoint)upstream.Client.LocalEndPoint);
+				mappings[local] = real;
+
+				Relay(client.Client, upstream.Client);
+
+				// If the trait never consumed the mapping (the client never got
+				// as far as joining), drop it so the table cannot leak - but
+				// only if it is still ours: a newer connection may already have
+				// reused the (now closed) loopback port, and its fresh mapping
+				// must survive.
+				RemoveMappingIfOurs(local, real);
 			}
 			catch (Exception e)
 			{
 				Log($"error handling {peer}: {e.Message}");
-				Close(client);
-				return;
 			}
-
-			// Ban check, under the host's lock (the OpenRA lobby lock).
-			Func<string, bool> banned;
-			lock (banLock)
-				banned = isBanned;
-			if (banned != null && banned(real.Address.ToString()))
+			finally
 			{
-				Log($"{real} is banned; closing before the engine sees it");
-				Close(client);
-				return;
-			}
+				// Every path disposes the upstream socket it opened - a
+				// failed connect, a relay error, an unexpected exception -
+				// so a bad join cannot leak a file descriptor. Closing a
+				// socket that Relay already closed is not an error.
+				if (upstream != null)
+					Close(upstream);
 
-			TcpClient upstream;
+				if (perIpKey != null)
+					ReleasePerIp(perIpKey);
+			}
+		}
+
+		/// <summary>
+		/// Connect to the engine with a timeout. Returns null - after
+		/// disposing the socket it opened - when the engine did not accept:
+		/// the engine stops listening while a game runs, so a connect can
+		/// fail on every join for a whole match, and each attempt must not
+		/// leak a file descriptor.
+		/// </summary>
+		TcpClient ConnectUpstream(IPEndPoint real)
+		{
+			var upstream = new TcpClient();
+			var connected = false;
 			try
 			{
-				upstream = new TcpClient();
-
 				// A connect without a timeout can hang the handler thread on
 				// a black-holed route; bound it like every other phase.
-				var connect = upstream.ConnectAsync(upstreamAddress, upstreamPort);
-				if (!connect.Wait(options.ConnectTimeoutMs))
+				// BeginConnect completes on the socket's own asynchronous
+				// engine rather than a shared worker thread, so a full cap
+				// of waiting handlers cannot starve it.
+				var pending = upstream.Client.BeginConnect(upstreamAddress, upstreamPort, null, null);
+				if (!pending.AsyncWaitHandle.WaitOne(options.ConnectTimeoutMs))
 				{
 					Log($"the engine at {upstreamAddress}:{upstreamPort} did not accept within {options.ConnectTimeoutMs} ms for {real}; closing");
-					Close(upstream);
-					Close(client);
-					return;
+					return null;
 				}
-			}
-			catch (AggregateException e)
-			{
-				// The engine stops listening while a game runs; the player
-				// sees the same thing they would today.
-				Log($"cannot reach the engine at {upstreamAddress}:{upstreamPort} for {real}: {e.InnerException?.Message}; closing");
-				Close(client);
-				return;
+
+				upstream.Client.EndConnect(pending);
+				connected = true;
+				return upstream;
 			}
 			catch (Exception e)
 			{
+				// The engine stops listening while a game runs; the player
+				// sees the same thing they would today.
 				Log($"cannot reach the engine at {upstreamAddress}:{upstreamPort} for {real}: {e.Message}; closing");
-				Close(client);
-				return;
+				return null;
 			}
-
-			upstream.NoDelay = true;
-
-			// The engine sees the upstream connection's local endpoint as the
-			// client endpoint, so key the mapping on that full endpoint -
-			// address and port, not the port alone: a connection that did
-			// not come from the front door's own outbound socket must never
-			// be able to claim another player's address by port collision.
-			// Record it before any byte moves so the trait can stamp the
-			// lobby record before the lobby first syncs.
-			var local = Normalize((IPEndPoint)upstream.Client.LocalEndPoint);
-			mappings[local] = real;
-
-			Relay(client.Client, upstream.Client);
-
-			// If the trait never consumed the mapping (the client never got
-			// as far as joining), drop it so the table cannot leak - but
-			// only if it is still ours: a newer connection may already have
-			// reused the (now closed) loopback port, and its fresh mapping
-			// must survive.
-			RemoveMappingIfOurs(local, real);
+			finally
+			{
+				if (!connected)
+					Close(upstream);
+			}
 		}
 
 		void Relay(Socket client, Socket upstream)
 		{
 			using (var done = new ManualResetEvent(false))
 			{
-				ThreadPool.QueueUserWorkItem(_ => Copy(client, upstream, done));
-				ThreadPool.QueueUserWorkItem(_ => Copy(upstream, client, done));
+				// Dedicated threads, not the shared .NET worker pool: each
+				// direction blocks in Receive for the connection's whole
+				// life, and at a full cap that must never hold - or wait
+				// behind - shared worker threads, which the rest of the
+				// process needs and which .NET replaces only slowly once
+				// they are all blocked. Dedicated threads stay bounded:
+				// at most three per connection (this handler plus the two
+				// directions), and the global cap bounds the connections.
+				// (Async I/O would avoid the threads too, but would turn
+				// the deliberately simple blocking read loop into a state
+				// machine for no gain at a game server's scale.)
+				var toUpstream = new Thread(() => Copy(client, upstream, done))
+				{ IsBackground = true, Name = "openra-realip-relay" };
+				var toClient = new Thread(() => Copy(upstream, client, done))
+				{ IsBackground = true, Name = "openra-realip-relay" };
+				toUpstream.Start();
+				toClient.Start();
 
 				// The relay is one unit: when either direction ends (EOF,
 				// error or a timeout), both sockets are closed together.
@@ -481,21 +670,27 @@ namespace ProxyProtocol
 
 				while (true)
 				{
-					// A silent peer must not hold the handler thread, the
-					// buffers and the file descriptors forever; the total
-					// timeout (when set) bounds the connection's lifetime.
-					if (idleTimeoutMs > 0)
+					// Budget this receive with the idle timeout and, taken
+					// from the same budget, the total deadline. The
+					// deadline is enforced even when the idle timeout is
+					// disabled (0): "no idle limit" must not quietly mean
+					// "no limit at all" for a connection that never speaks
+					// again.
+					var budget = int.MaxValue;
+					if (deadline.HasValue)
 					{
-						var budget = idleTimeoutMs;
-						if (deadline.HasValue)
-						{
-							var remaining = (int)(deadline.Value - DateTime.UtcNow).TotalMilliseconds;
-							if (remaining <= 0)
-								break;
+						var remaining = (int)(deadline.Value - DateTime.UtcNow).TotalMilliseconds;
+						if (remaining <= 0)
+							break;
 
-							budget = Math.Min(budget, remaining);
-						}
+						budget = remaining;
+					}
 
+					if (idleTimeoutMs > 0 && idleTimeoutMs < budget)
+						budget = idleTimeoutMs;
+
+					if (budget < int.MaxValue)
+					{
 						try { from.ReceiveTimeout = Math.Max(1, budget); }
 						catch { /* the socket may already be closed */ }
 					}

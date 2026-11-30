@@ -33,8 +33,20 @@ namespace ProxyProtocol
 		public int MaxConnections = 64;
 
 		/// <summary>Maximum concurrently relayed connections from one
-		/// client address. 0 disables the per-address cap.</summary>
+		/// client address. For a trusted peer the address is the real
+		/// client address its header names (counting the proxy's own
+		/// address instead would throttle every player behind it
+		/// together); for an untrusted peer it is the peer's own address.
+		/// 0 disables the per-address cap.</summary>
 		public int MaxConnectionsPerIp = 8;
+
+		/// <summary>IPv6 addresses that share this prefix length share one
+		/// per-address bucket. The default /64 matches how addresses are
+		/// handed out in practice (one subscriber, one /64), so a single
+		/// subscriber cannot hold one slot per full address and quietly
+		/// defeat the cap. 128 keys the full address. IPv4 is always
+		/// keyed on the full address.</summary>
+		public int MaxConnectionsPerIpV6PrefixBits = 64;
 
 		/// <summary>Timeout for the upstream connect to the engine.</summary>
 		public int ConnectTimeoutMs = 10000;
@@ -57,6 +69,8 @@ namespace ProxyProtocol
 				throw new ArgumentException("MaxConnections must be at least 1: the cap must exist.");
 			if (MaxConnectionsPerIp < 0)
 				throw new ArgumentException("MaxConnectionsPerIp must not be negative (0 disables it).");
+			if (MaxConnectionsPerIpV6PrefixBits < 0 || MaxConnectionsPerIpV6PrefixBits > 128)
+				throw new ArgumentException("MaxConnectionsPerIpV6PrefixBits must be a prefix length between 0 and 128.");
 			if (ConnectTimeoutMs <= 0)
 				throw new ArgumentException("ConnectTimeoutMs must be positive.");
 			if (HandshakeTimeoutMs <= 0)

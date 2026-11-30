@@ -120,38 +120,46 @@ namespace ProxyProtocol.Tests
 					break;
 				}
 
-				lock (accepted)
-					accepted.Add(client);
-
-				client.NoDelay = true;
-				lock (SeenEndpoints)
-					SeenEndpoints.Add((IPEndPoint)client.Client.RemoteEndPoint);
-
-				var buffer = new byte[65536];
-				try
-				{
-					while (true)
-					{
-						var n = client.Client.Receive(buffer, System.Net.Sockets.SocketFlags.None);
-						if (n == 0)
-							break;
-
-						var payload = System.Text.Encoding.ASCII.GetString(buffer, 0, n);
-						lock (SeenPayloads)
-							SeenPayloads.Add(payload);
-						var sent = 0;
-						while (sent < n)
-							sent += client.Client.Send(buffer, sent, n - sent, System.Net.Sockets.SocketFlags.None);
-					}
-				}
-				catch
-				{
-					// closed
-				}
-
-				try { client.Close(); }
-				catch { /* closed */ }
+				// One reader per connection: the engine accepts concurrently,
+				// and the front-door tests relay several connections at once.
+				var reader = new System.Threading.Thread(() => Serve(client)) { IsBackground = true };
+				reader.Start();
 			}
+		}
+
+		void Serve(TcpClient client)
+		{
+			lock (accepted)
+				accepted.Add(client);
+
+			client.NoDelay = true;
+			lock (SeenEndpoints)
+				SeenEndpoints.Add((IPEndPoint)client.Client.RemoteEndPoint);
+
+			var buffer = new byte[65536];
+			try
+			{
+				while (true)
+				{
+					var n = client.Client.Receive(buffer, System.Net.Sockets.SocketFlags.None);
+					if (n == 0)
+						break;
+
+					var payload = System.Text.Encoding.ASCII.GetString(buffer, 0, n);
+					lock (SeenPayloads)
+						SeenPayloads.Add(payload);
+					var sent = 0;
+					while (sent < n)
+						sent += client.Client.Send(buffer, sent, n - sent, System.Net.Sockets.SocketFlags.None);
+				}
+			}
+			catch
+			{
+				// closed
+			}
+
+			try { client.Close(); }
+			catch { /* closed */ }
 		}
 
 		public void Dispose()

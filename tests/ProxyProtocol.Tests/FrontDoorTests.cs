@@ -22,6 +22,12 @@ using System.Text;
 using System.Threading;
 using Xunit;
 
+// The front-door tests assert process-wide resource behaviour (the failed
+// upstream connect must not leak a file descriptor), which only means
+// something when no other test class is opening its own sockets at the
+// same time: run the assembly's test collections one at a time.
+[assembly: CollectionBehavior(DisableTestParallelization = true)]
+
 namespace ProxyProtocol.Tests
 {
 	/// <summary>
@@ -366,8 +372,13 @@ namespace ProxyProtocol.Tests
 		}
 
 		[Fact]
-		public void ConnectionOverThePerAddressCapIsRefusedGracefully()
+		public void TrustedPeerClaimingDifferentAddressesPassesThePerAddressCap()
 		{
+			// Every connection arrives from the same raw peer (loopback here
+			// stands in for the trusted proxy): the per-address cap must
+			// follow the real client address the header claims, not the
+			// proxy's address, or all players behind the proxy share one
+			// bucket.
 			var options = new FrontDoorOptions { MaxConnectionsPerIp = 1 };
 			using (var door = FrontDoor.Start(
 				new IPEndPoint(IPAddress.Loopback, 0), IPAddress.Loopback, upstream.Port,
@@ -376,19 +387,43 @@ namespace ProxyProtocol.Tests
 				var first = Connect(door);
 				try
 				{
-					var header = TestAddresses.V2(0x01, 0x11,
+					var firstHeader = TestAddresses.V2(0x01, 0x11,
 						TestAddresses.V4Bytes(TestAddresses.DocV4a), TestAddresses.V4Bytes("198.51.100.7"), 40008,
 						(ushort)((IPEndPoint)door.ListenEndPoint).Port);
-					first.Send(header, SocketFlags.None);
+					first.Send(firstHeader, SocketFlags.None);
 					first.Send(Encoding.ASCII.GetBytes("one"), SocketFlags.None);
 					WaitForPayload("one");
 
-					// Same loopback address, same per-address cap.
+					// A different claimed client address through the same
+					// proxy passes, even at one connection per address.
 					var second = Connect(door);
 					try
 					{
-						Assert.True(WaitForClose(second));
-						Assert.Equal(1, SeenEndpoints().Length);
+						var secondHeader = TestAddresses.V2(0x01, 0x11,
+							TestAddresses.V4Bytes(TestAddresses.DocV4c), TestAddresses.V4Bytes("198.51.100.7"), 40009,
+							(ushort)((IPEndPoint)door.ListenEndPoint).Port);
+						second.Send(secondHeader, SocketFlags.None);
+						second.Send(Encoding.ASCII.GetBytes("two"), SocketFlags.None);
+						WaitForPayload("two");
+
+						// The same claimed address again is refused after the
+						// header names it - closed, never reaching the engine.
+						var third = Connect(door);
+						try
+						{
+							var thirdHeader = TestAddresses.V2(0x01, 0x11,
+								TestAddresses.V4Bytes(TestAddresses.DocV4a), TestAddresses.V4Bytes("198.51.100.7"), 40010,
+								(ushort)((IPEndPoint)door.ListenEndPoint).Port);
+							third.Send(thirdHeader, SocketFlags.None);
+
+							Assert.True(WaitForClose(third));
+							Assert.Equal(2, SeenEndpoints().Length);
+							Assert.Equal(2, upstream.SeenPayloads.Count);
+						}
+						finally
+						{
+							third.Close();
+						}
 					}
 					finally
 					{
@@ -399,6 +434,278 @@ namespace ProxyProtocol.Tests
 				{
 					first.Close();
 				}
+			}
+		}
+
+		[Fact]
+		public void UntrustedPeerOverThePerAddressCapIsRefusedGracefully()
+		{
+			// An untrusted peer is never parsed, so its per-address slot is
+			// keyed on its own address from accept time on.
+			var options = new FrontDoorOptions { MaxConnectionsPerIp = 1 };
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.Loopback, 0), IPAddress.Loopback, upstream.Port,
+				new CidrSet(new string[0]), IsBanned, "(none)", options))
+			{
+				var first = Connect(door);
+				try
+				{
+					first.Send(Encoding.ASCII.GetBytes("one"), SocketFlags.None);
+					WaitForPayload("one");
+
+					// Same raw address, over the cap: refused at the door.
+					var second = Connect(door);
+					try
+					{
+						Assert.True(WaitForClose(second));
+						Assert.Single(SeenEndpoints());
+					}
+					finally
+					{
+						second.Close();
+					}
+				}
+				finally
+				{
+					first.Close();
+				}
+			}
+		}
+
+		[Fact]
+		public void IPv6AddressesInTheSamePrefixShareThePerAddressCap()
+		{
+			// Default /64 keying: two claimed IPv6 sources in the same /64
+			// share one bucket (one subscriber, one /64), so the second is
+			// refused; a source outside the /64 passes.
+			var options = new FrontDoorOptions { MaxConnectionsPerIp = 1 };
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.IPv6Any, 0), IPAddress.Loopback, upstream.Port,
+				new CidrSet(new[] { "127.0.0.1/32", "::1/128" }), IsBanned, "loopback (tests)", options))
+			{
+				var first = ConnectV6(door);
+				try
+				{
+					var firstHeader = TestAddresses.V2(0x01, 0x21,
+						TestAddresses.V6Bytes("2001:db8::a"), TestAddresses.V6Bytes("2001:db8::ffff"), 40011,
+						(ushort)((IPEndPoint)door.ListenEndPoint).Port);
+					first.Send(firstHeader, SocketFlags.None);
+					first.Send(Encoding.ASCII.GetBytes("one"), SocketFlags.None);
+					WaitForPayload("one");
+
+					var second = ConnectV6(door);
+					try
+					{
+						var secondHeader = TestAddresses.V2(0x01, 0x21,
+							TestAddresses.V6Bytes("2001:db8::b"), TestAddresses.V6Bytes("2001:db8::ffff"), 40012,
+							(ushort)((IPEndPoint)door.ListenEndPoint).Port);
+						second.Send(secondHeader, SocketFlags.None);
+
+						Assert.True(WaitForClose(second));
+					}
+					finally
+					{
+						second.Close();
+					}
+
+					// A different /64 is a different bucket.
+					var third = ConnectV6(door);
+					try
+					{
+						var thirdHeader = TestAddresses.V2(0x01, 0x21,
+							TestAddresses.V6Bytes("2001:db8:1::a"), TestAddresses.V6Bytes("2001:db8::ffff"), 40013,
+							(ushort)((IPEndPoint)door.ListenEndPoint).Port);
+						third.Send(thirdHeader, SocketFlags.None);
+						third.Send(Encoding.ASCII.GetBytes("three"), SocketFlags.None);
+						WaitForPayload("three");
+
+						Assert.Equal(2, SeenEndpoints().Length);
+					}
+					finally
+					{
+						third.Close();
+					}
+				}
+				finally
+				{
+					first.Close();
+				}
+			}
+		}
+
+		[Fact]
+		public void IPv6PerAddressKeyingFollowsTheConfiguredPrefixLength()
+		{
+			// With the prefix length set to the full address, two addresses
+			// in the same /64 no longer share a bucket.
+			var options = new FrontDoorOptions { MaxConnectionsPerIp = 1, MaxConnectionsPerIpV6PrefixBits = 128 };
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.IPv6Any, 0), IPAddress.Loopback, upstream.Port,
+				new CidrSet(new[] { "127.0.0.1/32", "::1/128" }), IsBanned, "loopback (tests)", options))
+			{
+				var first = ConnectV6(door);
+				try
+				{
+					var firstHeader = TestAddresses.V2(0x01, 0x21,
+						TestAddresses.V6Bytes("2001:db8::a"), TestAddresses.V6Bytes("2001:db8::ffff"), 40014,
+						(ushort)((IPEndPoint)door.ListenEndPoint).Port);
+					first.Send(firstHeader, SocketFlags.None);
+					first.Send(Encoding.ASCII.GetBytes("one"), SocketFlags.None);
+					WaitForPayload("one");
+
+					var second = ConnectV6(door);
+					try
+					{
+						var secondHeader = TestAddresses.V2(0x01, 0x21,
+							TestAddresses.V6Bytes("2001:db8::b"), TestAddresses.V6Bytes("2001:db8::ffff"), 40015,
+							(ushort)((IPEndPoint)door.ListenEndPoint).Port);
+						second.Send(secondHeader, SocketFlags.None);
+						second.Send(Encoding.ASCII.GetBytes("two"), SocketFlags.None);
+						WaitForPayload("two");
+
+						Assert.Equal(2, SeenEndpoints().Length);
+					}
+					finally
+					{
+						second.Close();
+					}
+				}
+				finally
+				{
+					first.Close();
+				}
+			}
+		}
+
+		[Fact]
+		public void TotalTimeoutEndsTheRelayEvenWithTheIdleTimeoutDisabled()
+		{
+			// Idle timeout disabled, total deadline set: the deadline alone
+			// must still end the relay - "no idle limit" must not also mean
+			// "no limit at all".
+			var options = new FrontDoorOptions { IdleTimeoutMs = 0, TotalTimeoutMs = 700 };
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.Loopback, 0), IPAddress.Loopback, upstream.Port,
+				new CidrSet(new[] { "127.0.0.1/32" }), IsBanned, "127.0.0.1/32 (tests)", options))
+			{
+				var client = Connect(door);
+				try
+				{
+					var header = TestAddresses.V2(0x01, 0x11,
+						TestAddresses.V4Bytes(TestAddresses.DocV4a), TestAddresses.V4Bytes("198.51.100.7"), 40016,
+						(ushort)((IPEndPoint)door.ListenEndPoint).Port);
+					client.Send(header, SocketFlags.None);
+
+					// Nothing more is sent, ever: the total deadline must
+					// close both sides on its own.
+					Assert.True(WaitForClose(client));
+				}
+				finally
+				{
+					client.Close();
+				}
+			}
+		}
+
+		[Fact]
+		public void FailedUpstreamConnectClosesTheClientAndDoesNotLeakSockets()
+		{
+			// An engine port with nothing listening (the engine stops
+			// listening while a game runs): every attempt must close the
+			// client gracefully and dispose the upstream socket it opened -
+			// no leaked file descriptor per failed join - and the door must
+			// keep accepting.
+			var deadEngine = new EchoServer(); // only to reserve a port
+			var deadPort = deadEngine.Port;
+			deadEngine.Dispose();
+
+			using (var door = FrontDoor.Start(
+				new IPEndPoint(IPAddress.Loopback, 0), IPAddress.Loopback, deadPort,
+				new CidrSet(new[] { "127.0.0.1/32" }), IsBanned, "127.0.0.1/32 (tests)"))
+			{
+				var descriptorsBefore = OpenFileDescriptors();
+
+				// Warm up the runtime's own per-process socket machinery
+				// first (the asynchronous engine's epoll setup and the
+				// thread infrastructure pay a small, bounded, one-off fd
+				// cost); the loop below measures per-attempt leaks, so the
+				// baseline must be taken after that cost.
+				for (var warmup = 0; warmup < 4; warmup++)
+				{
+					var warmupClient = Connect(door);
+					try
+					{
+						var header = TestAddresses.V2(0x01, 0x11,
+							TestAddresses.V4Bytes(TestAddresses.DocV4a), TestAddresses.V4Bytes("198.51.100.7"),
+							(ushort)(40016 + warmup), (ushort)((IPEndPoint)door.ListenEndPoint).Port);
+						warmupClient.Send(header, SocketFlags.None);
+						WaitForClose(warmupClient);
+					}
+					finally
+					{
+						warmupClient.Close();
+					}
+				}
+
+				descriptorsBefore = OpenFileDescriptors();
+
+				for (var i = 0; i < 16; i++)
+				{
+					var client = Connect(door);
+					try
+					{
+						var header = TestAddresses.V2(0x01, 0x11,
+							TestAddresses.V4Bytes(TestAddresses.DocV4a), TestAddresses.V4Bytes("198.51.100.7"),
+							(ushort)(40020 + i), (ushort)((IPEndPoint)door.ListenEndPoint).Port);
+						client.Send(header, SocketFlags.None);
+
+						Assert.True(WaitForClose(client), $"attempt {i}: the client was not closed");
+						Assert.Empty(SeenEndpoints()); // the engine was never contacted
+					}
+					finally
+					{
+						client.Close();
+					}
+				}
+
+				// The door must still accept and its handler threads must
+				// still be running (a crash or a wedged loop would show up
+				// as a refused or hanging connect above; this re-checks the
+				// door accepts a fresh connection afterwards).
+				var probe = Connect(door);
+				try
+				{
+					Assert.True(WaitForClose(probe));
+				}
+				finally
+				{
+					probe.Close();
+				}
+
+				// Every failed attempt disposed its upstream socket: the
+				// process holds no extra descriptor per attempt (a small
+				// tolerance for the test runner's own churn; a leaked
+				// socket per attempt would be 16 beyond it). Linux only:
+				// /proc is where descriptors are countable.
+				var descriptorsAfter = OpenFileDescriptors();
+				if (descriptorsBefore.HasValue && descriptorsAfter.HasValue)
+					Assert.True(descriptorsAfter.Value <= descriptorsBefore.Value + 4,
+						$"file descriptors leaked: {descriptorsBefore.Value} before, {descriptorsAfter.Value} after");
+			}
+		}
+
+		static int? OpenFileDescriptors()
+		{
+			try
+			{
+				if (!System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Linux))
+					return null;
+
+				return System.IO.Directory.GetFiles("/proc/self/fd").Length;
+			}
+			catch
+			{
+				return null;
 			}
 		}
 
@@ -472,6 +779,14 @@ namespace ProxyProtocol.Tests
 			var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
 			var endpoint = (IPEndPoint)target.ListenEndPoint;
 			socket.Connect(new IPEndPoint(IPAddress.Loopback, endpoint.Port));
+			return socket;
+		}
+
+		Socket ConnectV6(FrontDoor door)
+		{
+			var endpoint = (IPEndPoint)door.ListenEndPoint;
+			var socket = new Socket(AddressFamily.InterNetworkV6, SocketType.Stream, ProtocolType.Tcp);
+			socket.Connect(new IPEndPoint(IPAddress.IPv6Loopback, endpoint.Port));
 			return socket;
 		}
 

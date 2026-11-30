@@ -45,11 +45,14 @@ Does:
   record or a ban list; an untrusted peer is never parsed and keeps its own
   address; a client whose mapping is missing (a bug, or a connection that
   bypassed the front door) is kicked on the next tick.
-- Bounds its resources: caps on concurrent connections (global and per
-  client address), a connect timeout, an overall header deadline, idle and
-  optional total timeouts on every relay. Anything over a cap is refused
-  gracefully; a resource-limit failure closes one connection, never the
-  server process.
+- Bounds its resources: caps on concurrent connections (global, and per
+  client address - for a trusted peer the address its header names, for an
+  untrusted peer its own, with IPv6 keyed per configurable prefix so one
+  /64 cannot hold every slot), a connect timeout, an overall header
+  deadline, idle and optional total timeouts on every relay (enforced
+  independently: disabling the idle timeout does not disable the total
+  deadline). Anything over a cap is refused gracefully; a resource-limit
+  failure closes one connection, never the server process.
 - Logs every decision as `realip:` lines in the server log.
 
 Doesn't:
@@ -123,9 +126,10 @@ engine derives the mod id from it, and clients must match the version.
 | `REALIP_TRUSTED` | Comma-separated CIDRs of peers allowed to send a PROXY header. Bare addresses are host routes. Empty: nobody is trusted. |
 | `REALIP_TRUST_MAX_PREFIX` | Optional `"<v4 bits>,<v6 bits>"` cap on prefix width, default `32,128`: only host routes. Widen only with a reason. |
 | `REALIP_MAX_CONNECTIONS` | Maximum concurrently relayed connections, default `64`. A connection over the cap is closed at the door and never reaches the engine. |
-| `REALIP_MAX_CONNECTIONS_PER_IP` | Maximum concurrently relayed connections from one client address, default `8`. `0` disables the per-address cap. |
+| `REALIP_MAX_CONNECTIONS_PER_IP` | Maximum concurrently relayed connections from one client address, default `8`. `0` disables the per-address cap. For a trusted peer the address is the real client address its PROXY header names (a cap on the proxy's own address would throttle every player behind it together); for an untrusted peer it is the peer's own address. |
+| `REALIP_PER_IP_V6_PREFIX` | IPv6 prefix length the per-address cap keys on, default `64`: addresses sharing the prefix share one bucket, so one subscriber (typically one /64) cannot hold a slot per full address. `128` keys the full address. IPv4 is always keyed on the full address. |
 | `REALIP_IDLE_TIMEOUT` | Seconds a relayed connection may stay silent before both sides are closed, default `300`. `0` disables the idle timeout. |
-| `REALIP_TOTAL_TIMEOUT` | Seconds a relayed connection may live in total, default `0` (unlimited): a game may take as long as it takes; the idle timeout bounds dead connections. |
+| `REALIP_TOTAL_TIMEOUT` | Seconds a relayed connection may live in total, default `0` (unlimited): a game may take as long as it takes; the idle timeout bounds dead connections. Enforced independently of the idle timeout: with the idle timeout disabled, the total deadline still ends the connection. |
 
 Any invalid value fails the server start on purpose: a front door that
 cannot do its job must not run half-blind.
